@@ -1,0 +1,6 @@
+{
+  "name": "StreamVault",
+  "description": "Material You media downloader for Android saving audio and video directly to Music/StreamVault with native YouTube and Spotify detection alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StreamVault</string>
+    <string name="listener_label">StreamVault Media Listener</string>
+    <string name="scanner_label">StreamVault Playlist Reader</string>
+    <string name="scanner_desc">Reads active songs and playlists from YouTube and Spotify to show download alerts.</string>
+</resources>
