@@ -159,11 +159,16 @@ def _extract_youtube_playlist_url(url: str) -> str | None:
         return None
 
 
+def is_soundcloud_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return "soundcloud.com/" in low or "on.soundcloud.com/" in low
+
+
 def inspect_url(url: str) -> MediaPreview:
-    """Fetch metadata preview for a YouTube or Spotify URL and auto-detect playlists."""
+    """Fetch metadata preview for a YouTube, Spotify, or SoundCloud URL and auto-detect playlists."""
     clean_url = url.strip()
     if not clean_url:
-        raise ValueError("Please enter a valid YouTube or Spotify URL.")
+        raise ValueError("Please enter a valid YouTube, Spotify, or SoundCloud URL.")
 
     if is_spotify_url(clean_url):
         col = resolve_spotify_url(clean_url)
@@ -248,15 +253,17 @@ def inspect_url(url: str) -> MediaPreview:
         if not thumb and first.get("thumbnails"):
             thumb = first["thumbnails"][-1].get("url", "")
 
-    uploader = info.get("uploader") or info.get("channel") or "YouTube"
+    sc_source = is_soundcloud_url(clean_url)
+    default_uploader = "SoundCloud" if sc_source else "YouTube"
+    uploader = info.get("uploader") or info.get("channel") or default_uploader
     if is_pl:
         subtitle = f"Playlist · {len(raw_entries)} items · {uploader}"
     else:
         subtitle = uploader
 
     return MediaPreview(
-        source="youtube",
-        title=info.get("title") or "YouTube Media",
+        source="soundcloud" if sc_source else "youtube",
+        title=info.get("title") or ("SoundCloud Track" if sc_source else "YouTube Media"),
         subtitle=subtitle,
         thumbnail_url=thumb,
         duration_sec=int(info.get("duration") or 0),
@@ -362,7 +369,7 @@ def _cleanup_sidecar_thumbnails(filepath: Path) -> None:
 
 
 def _find_sidecar_thumbnail_bytes(filepath: Path) -> bytes | None:
-    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+    for ext in (".jpg", ".jpeg", ".png", ".webp", ".avif"):
         cand = filepath.with_suffix(ext)
         if cand.is_file():
             try:
@@ -688,7 +695,8 @@ def download_media(
     """Download a YouTube or Spotify URL according to AppConfig."""
     t_start = time.monotonic()
     spotify_source = is_spotify_url(url)
-    effective_cfg = cfg.effective_download_config(is_spotify=spotify_source)
+    soundcloud_source = is_soundcloud_url(url)
+    effective_cfg = cfg.effective_download_config(is_spotify=spotify_source or soundcloud_source)
     out_dir = Path(effective_cfg.download_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -830,8 +838,6 @@ def _download_youtube(
                 ydl_opts["postprocessor_args"] = {"ffmpegmetadata": ["-id3v2_version", "3"]}
         if supports_thumb:
             ydl_opts["writethumbnail"] = True
-            postprocessors.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg"})
-            postprocessors.append({"key": "EmbedThumbnail"})
     else:
         ydl_opts["format"] = _build_video_format_selector(cfg)
         ydl_opts["merge_output_format"] = cfg.video_format
@@ -843,8 +849,6 @@ def _download_youtube(
             postprocessors.append({"key": "FFmpegMetadata"})
         if supports_thumb:
             ydl_opts["writethumbnail"] = True
-            postprocessors.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg"})
-            postprocessors.append({"key": "EmbedThumbnail"})
 
     if postprocessors:
         ydl_opts["postprocessors"] = postprocessors
@@ -1132,9 +1136,6 @@ def _download_spotify(
         ]
         if cfg.embed_metadata:
             postprocessors.append({"key": "FFmpegMetadata"})
-        if supports_thumb:
-            postprocessors.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg"})
-            postprocessors.append({"key": "EmbedThumbnail"})
 
         ydl_opts: dict = {
             "format": "bestaudio/best",
