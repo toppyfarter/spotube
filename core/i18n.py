@@ -42,15 +42,15 @@ LANGUAGES: list[tuple[str, str]] = [
 
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "en": {
-        "win_title": "{app} — Spotify & YouTube Downloader",
+        "win_title": "{app} — Spotify, YouTube & SoundCloud Downloader",
         "nav_toggle_tip": "Toggle Navigation Pane",
         "nav_download": "Downloader",
         "nav_history": "History",
         "nav_settings": "Settings",
         "engine_status": "Engine Status",
         "dl_title": "Download Media",
-        "dl_subtitle": "Paste any YouTube video or playlist, or Spotify track, album, or playlist URL.",
-        "url_placeholder": "https://www.youtube.com/watch?v=... or https://open.spotify.com/track/...",
+        "dl_subtitle": "Paste any YouTube video/playlist, Spotify track/album/playlist, or SoundCloud track/set URL.",
+        "url_placeholder": "https://www.youtube.com/watch?v=..., https://open.spotify.com/track/..., or https://soundcloud.com/...",
         "btn_paste": "Paste",
         "btn_fetch": "Fetch Info",
         "btn_fetching": "Fetching...",
@@ -95,7 +95,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_download": "Download",
         "btn_activity_log": "Activity Log",
         "log_placeholder": "Activity log will appear here...",
-        "msg_enter_url": "Please enter a YouTube or Spotify URL first.",
+        "msg_enter_url": "Please enter a YouTube, Spotify, or SoundCloud URL first.",
         "msg_fetch_err": "Could not fetch media info: {err}",
         "msg_saved": "Saved {n} file(s) to {dir}",
         "msg_cancelled": "Download was cancelled.",
