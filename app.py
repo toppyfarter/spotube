@@ -116,6 +116,7 @@ from core.downloader import (
     PlaylistEntry,
     download_media,
     inspect_url,
+    is_soundcloud_url,
 )
 from core.geo_locale import detect_ip_language
 from core.i18n import (
@@ -251,6 +252,101 @@ def _open_local_path(path: Path) -> None:
         os.startfile(str(path))
     else:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+
+def _set_close_button_enabled(win: QWidget, enabled: bool) -> None:
+    """Enable or disable the native Windows title-bar close (X) button without recreating the window."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        hwnd = int(win.winId())
+        user32 = ctypes.windll.user32
+        hmenu = user32.GetSystemMenu(hwnd, False)
+        if hmenu:
+            SC_CLOSE = 0xF060
+            MF_BYCOMMAND = 0x00000000
+            MF_ENABLED = 0x00000000
+            MF_GRAYED = 0x00000001
+            user32.EnableMenuItem(hmenu, SC_CLOSE, MF_BYCOMMAND | (MF_ENABLED if enabled else MF_GRAYED))
+            user32.DrawMenuBar(hwnd)
+    except Exception:
+        pass
+
+
+class CloseConfirmDialog(QDialog):
+    """Prompt shown when clicking the main window close button: Minimize or Fully Close."""
+
+    def __init__(self, theme_mode: str = "dark", lang: str = "en", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.choice: str = ""
+        self.setWindowTitle(tr(lang, "close_dlg_title"))
+        self.setWindowFlags(
+            (Qt.Window | Qt.WindowTitleHint | Qt.CustomizeWindowHint | Qt.WindowStaysOnTopHint)
+            & ~Qt.WindowCloseButtonHint
+        )
+        self.setWindowModality(Qt.NonModal)
+        self.setFixedSize(360, 148)
+
+        p = PALETTES.get(theme_mode, PALETTES["dark"])
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background-color: {p['bg']};
+                color: {p['text']};
+            }}
+            QLabel {{
+                color: {p['text']};
+                background: transparent;
+            }}
+            QLabel#MutedLabel {{
+                color: {p['text_muted']};
+                font-size: 12px;
+            }}
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        title_lbl = QLabel(tr(lang, "close_dlg_title"))
+        title_lbl.setStyleSheet("font-size: 14px; font-weight: 700;")
+        root.addWidget(title_lbl)
+
+        msg_lbl = QLabel(tr(lang, "close_dlg_msg"))
+        msg_lbl.setObjectName("MutedLabel")
+        msg_lbl.setWordWrap(True)
+        root.addWidget(msg_lbl, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.btn_minimize = FluentButton(tr(lang, "close_dlg_minimize"), variant="standard")
+        self.btn_minimize.setMinimumHeight(32)
+        self.btn_minimize.clicked.connect(self._on_minimize)
+
+        self.btn_quit = FluentButton(tr(lang, "close_dlg_quit"), variant="accent")
+        self.btn_quit.setMinimumHeight(32)
+        self.btn_quit.clicked.connect(self._on_quit)
+
+        btn_row.addWidget(self.btn_minimize)
+        btn_row.addWidget(self.btn_quit)
+        root.addLayout(btn_row)
+
+    def _on_minimize(self) -> None:
+        self.choice = "minimize"
+        self.accept()
+
+    def _on_quit(self) -> None:
+        self.choice = "quit"
+        self.accept()
+
+    def reject(self) -> None:
+        # Force user to pick Minimize or Close
+        pass
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -735,6 +831,9 @@ class StreamVaultApp(FluentWindow):
         self._detect_in_flight: bool = False
         self._auto_detect_dialog_open: bool = False
         self._active_detect_dialog: AutoDetectDialog | None = None
+        self._close_prompt_active: bool = False
+        self._force_close: bool = False
+        self._close_dialog: CloseConfirmDialog | None = None
         self._log_records: list[tuple[str, str, str, str]] = []
 
         self._auto_inspect_timer = QTimer(self)
@@ -1808,10 +1907,10 @@ class StreamVaultApp(FluentWindow):
     def _sync_search_style_visibility(self) -> None:
         is_adv = str(self.settings_tier_control.currentData() or "default") == "advanced"
         clean = self.url_input.text().strip() if hasattr(self, "url_input") else ""
-        is_yt = (self._last_preview is not None and self._last_preview.source == "youtube") or (
-            bool(clean) and not is_spotify_url(clean) and _is_youtube_url(clean)
-        )
-        self.search_style_row_widget.setVisible(is_adv and (not is_yt))
+        is_direct_yt_or_sc = (
+            self._last_preview is not None and self._last_preview.source in ("youtube", "soundcloud")
+        ) or (bool(clean) and not is_spotify_url(clean) and (_is_youtube_url(clean) or is_soundcloud_url(clean)))
+        self.search_style_row_widget.setVisible(is_adv and (not is_direct_yt_or_sc))
 
     def _apply_search_style(self, style: str) -> None:
         self._sync_search_style_visibility()
@@ -1872,7 +1971,7 @@ class StreamVaultApp(FluentWindow):
 
         self._sync_search_style_visibility()
 
-        if is_spotify_url(clean):
+        if is_spotify_url(clean) or is_soundcloud_url(clean):
             idx = self.mode_control.findData("audio")
             if idx >= 0 and self.mode_control.currentIndex() != idx:
                 self.mode_control.setCurrentIndex(idx)
@@ -2015,6 +2114,12 @@ class StreamVaultApp(FluentWindow):
                 "background: #1DB954; color: #000000; font-weight: 700; "
                 "font-size: 10px; border-radius: 5px; padding: 2px 8px;"
             )
+        elif preview.source == "soundcloud":
+            self.source_badge.setText("SOUNDCLOUD")
+            self.source_badge.setStyleSheet(
+                "background: #FF5500; color: #FFFFFF; font-weight: 700; "
+                "font-size: 10px; border-radius: 5px; padding: 2px 8px;"
+            )
         else:
             self.source_badge.setText("YOUTUBE")
             self.source_badge.setStyleSheet(
@@ -2040,7 +2145,7 @@ class StreamVaultApp(FluentWindow):
             self.thumb_label.setPixmap(_rounded_pixmap(pix, 120, 68, 6.0))
         else:
             self.thumb_label.setPixmap(QPixmap())
-            self.thumb_label.setText("Audio" if preview.source == "spotify" else "Video")
+            self.thumb_label.setText("Audio" if preview.source in ("spotify", "soundcloud") else "Video")
 
         if preview.is_playlist and preview.entries:
             self._populate_playlist_panel(preview.entries)
@@ -2129,6 +2234,7 @@ class StreamVaultApp(FluentWindow):
                 settings_tier=self.cfg.download_settings_tier,
                 thumb_bytes=thumb_bytes,
                 theme_mode=self.theme_mode,
+                lang=self._active_lang(),
                 parent=None,
             )
             self._active_detect_dialog = dlg
@@ -2506,7 +2612,36 @@ class StreamVaultApp(FluentWindow):
         self._repair_win.setWindowModality(Qt.ApplicationModal)
         self._repair_win.show()
 
+    def _on_close_dialog_finished(self, _res: int) -> None:
+        dlg = self._close_dialog
+        self._close_dialog = None
+        self._close_prompt_active = False
+        _set_close_button_enabled(self, True)
+        choice = dlg.choice if dlg is not None else ""
+        if choice == "minimize":
+            self.showMinimized()
+        elif choice == "quit":
+            self._force_close = True
+            self.close()
+
     def closeEvent(self, event) -> None:
+        if not self._force_close:
+            event.ignore()
+            if self._close_prompt_active:
+                _set_close_button_enabled(self, False)
+                if self._close_dialog is not None:
+                    self._close_dialog.raise_()
+                    self._close_dialog.activateWindow()
+                return
+            self._close_prompt_active = True
+            dlg = CloseConfirmDialog(theme_mode=self.theme_mode, lang=self._active_lang(), parent=self)
+            self._close_dialog = dlg
+            dlg.finished.connect(self._on_close_dialog_finished)
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+
         self._cancel_event.set()
         self._auto_detect_timer.stop()
         self._auto_inspect_timer.stop()
@@ -2525,6 +2660,7 @@ class StreamVaultApp(FluentWindow):
                 pass
             self._repair_win = None
         super().closeEvent(event)
+        QApplication.quit()
 
 
 def main() -> None:
