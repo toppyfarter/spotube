@@ -13,7 +13,6 @@ BIN_DIR = ROOT / "bin"
 REQUIREMENTS_FILE = ROOT / "requirements.txt"
 FFMPEG_URLS = [
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
 ]
 
 
@@ -26,13 +25,12 @@ def _ensure_pip() -> None:
             stderr=subprocess.DEVNULL,
         )
     except subprocess.CalledProcessError:
-        print("Bootstrapping pip...")
+        print("bootstrapping pip...")
         subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], check=True)
 
 
 def ensure_dependencies() -> None:
-    """Automatically download and install required Python packages and PyInstaller before compiling."""
-    print("[1/3] Checking and downloading required Python dependencies...")
+    print("downloading python deps")
     _ensure_pip()
 
     cmd = [sys.executable, "-m", "pip", "install", "--upgrade"]
@@ -48,7 +46,7 @@ def ensure_dependencies() -> None:
         ]
     cmd.append("pyinstaller>=6.10.0")
     subprocess.run(cmd, check=True)
-    print("All required dependencies are installed.")
+    print("nothing is missing,you are halfway done!")
 
 
 def _download_file(url: str, dest: Path) -> None:
@@ -71,15 +69,15 @@ def _download_file(url: str, dest: Path) -> None:
 
 
 def ensure_ffmpeg() -> None:
-    print("[2/3] Checking FFmpeg binaries...")
+    print("checking ffmpeg path")
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = BIN_DIR / "ffmpeg.exe"
     ffprobe_exe = BIN_DIR / "ffprobe.exe"
     if ffmpeg_exe.is_file() and ffprobe_exe.is_file():
-        print("FFmpeg binaries already present in bin/.")
+        print("ffmpeg already installed")
         return
 
-    print("Downloading FFmpeg binaries to bundle into StreamVault.exe...")
+    print("downloading ffmpeg")
     with tempfile.TemporaryDirectory() as tmpdir:
         zip_path = Path(tmpdir) / "ffmpeg.zip"
         downloaded = False
@@ -93,7 +91,7 @@ def ensure_ffmpeg() -> None:
                 print(f"Mirror failed ({exc}), trying next...")
 
         if not downloaded or not zip_path.is_file():
-            raise RuntimeError("Failed to download FFmpeg binaries from all mirrors.")
+            raise RuntimeError("ima get a bomb to github data center")
 
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.namelist():
@@ -103,8 +101,8 @@ def ensure_ffmpeg() -> None:
                         shutil.copyfileobj(src_f, dst_f)
 
     if not (ffmpeg_exe.is_file() and ffprobe_exe.is_file()):
-        raise RuntimeError("FFmpeg archive did not contain ffmpeg.exe and ffprobe.exe.")
-    print("FFmpeg binaries extracted to bin/.")
+        raise RuntimeError("idk why did this happen fuck ffmpeg devs")
+    print("ffmpeg extraction done!")
 
 
 def _collect_windows_vc_runtime_args(sep: str) -> list[str]:
@@ -140,7 +138,7 @@ def build() -> None:
     ensure_dependencies()
     ensure_ffmpeg()
 
-    print("[3/3] Compiling StreamVault.exe with PyInstaller...")
+    print("compiling")
     sep = ";" if sys.platform == "win32" else ":"
     cmd = [
         sys.executable,
