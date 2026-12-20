@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.downloader import MediaPreview
+from core.i18n import tr
 from ui.fluent import (
     PALETTES,
     CardDivider,
@@ -49,6 +50,7 @@ class AutoDetectDialog(QDialog):
         settings_tier: str,
         thumb_bytes: bytes | None = None,
         theme_mode: str = "dark",
+        lang: str = "en",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -57,10 +59,15 @@ class AutoDetectDialog(QDialog):
         self.origin_label = origin_label
         self.settings_tier = settings_tier
         self.theme_mode = theme_mode
+        self.lang = lang
         self._checks: list[tuple[int, FluentCheckBox, QWidget, str]] = []
         self._positioned = False
 
-        src_name = "Spotify" if preview.source == "spotify" else "YouTube"
+        src_name = (
+            "Spotify"
+            if preview.source == "spotify"
+            else ("SoundCloud" if preview.source == "soundcloud" else "YouTube")
+        )
         self.setWindowTitle(f"StreamVault · {src_name}")
         self.setWindowFlags(
             Qt.Window
@@ -112,10 +119,10 @@ class AutoDetectDialog(QDialog):
 
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(6)
-        hdr = QLabel(f"Detected {src_name} ({origin_label})")
+        hdr = QLabel(tr(lang, "ad_detected_hdr", src=src_name, origin=origin_label))
         hdr.setStyleSheet("font-size: 13px; font-weight: 700;")
         hdr_row.addWidget(hdr, 1)
-        tier_lbl = QLabel("Default" if settings_tier == "default" else "Advanced")
+        tier_lbl = QLabel(tr(lang, "tier_default") if settings_tier == "default" else tr(lang, "tier_advanced"))
         tier_lbl.setObjectName("MutedLabel")
         hdr_row.addWidget(tier_lbl)
         root.addLayout(hdr_row)
@@ -146,9 +153,11 @@ class AutoDetectDialog(QDialog):
 
         meta_parts = [src_name]
         if preview.is_playlist:
-            meta_parts.append(f"Playlist · {preview.item_count} items")
+            meta_parts.append(tr(lang, "items_count", n=preview.item_count))
         else:
-            meta_parts.append("Track" if preview.source == "spotify" else "Video")
+            meta_parts.append(
+                tr(lang, "ad_type_track") if preview.source in ("spotify", "soundcloud") else tr(lang, "ad_type_video")
+            )
             dur = _fmt_dur(preview.duration_sec)
             if dur:
                 meta_parts.append(dur)
@@ -178,14 +187,14 @@ class AutoDetectDialog(QDialog):
 
             top_bar = QHBoxLayout()
             top_bar.setSpacing(6)
-            pl_hdr = QLabel("Choose Songs")
+            pl_hdr = QLabel(tr(lang, "pl_select_header"))
             pl_hdr.setObjectName("SectionTitle")
             self.count_lbl = QLabel("")
             self.count_lbl.setObjectName("MutedLabel")
-            btn_all = FluentButton("All", variant="subtle")
+            btn_all = FluentButton(tr(lang, "pl_select_all"), variant="subtle")
             btn_all.setMinimumHeight(22)
             btn_all.clicked.connect(lambda: self._set_all(True))
-            btn_none = FluentButton("None", variant="subtle")
+            btn_none = FluentButton(tr(lang, "pl_deselect_all"), variant="subtle")
             btn_none.setMinimumHeight(22)
             btn_none.clicked.connect(lambda: self._set_all(False))
             top_bar.addWidget(pl_hdr)
@@ -198,7 +207,7 @@ class AutoDetectDialog(QDialog):
             if len(preview.entries) > 6:
                 self.filter_input = QLineEdit()
                 self.filter_input.setFixedHeight(22)
-                self.filter_input.setPlaceholderText("Filter songs...")
+                self.filter_input.setPlaceholderText(tr(lang, "ad_filter_placeholder"))
                 self.filter_input.textChanged.connect(self._apply_filter)
                 pl_lay.addWidget(self.filter_input)
 
@@ -240,9 +249,9 @@ class AutoDetectDialog(QDialog):
             detail_lay.setContentsMargins(10, 8, 10, 8)
             detail_lay.setSpacing(4)
             preset_desc = (
-                "Balanced Default preset (1080p MP4 / 320 kbps MP3, CRF 23, cover & tags)"
+                tr(lang, "default_preset_hint")
                 if settings_tier == "default"
-                else "Using your Advanced custom download settings"
+                else tr(lang, "ad_advanced_hint")
             )
             preset_lbl = QLabel(preset_desc)
             preset_lbl.setObjectName("MutedLabel")
@@ -260,10 +269,10 @@ class AutoDetectDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_row.addStretch(1)
-        self.btn_cancel = FluentButton("Cancel", variant="standard", icon_name="close")
+        self.btn_cancel = FluentButton(tr(lang, "btn_cancel"), variant="standard", icon_name="close")
         self.btn_cancel.setMinimumHeight(30)
         self.btn_cancel.clicked.connect(self.reject)
-        self.btn_confirm = FluentButton("Confirm Download", variant="accent", icon_name="download")
+        self.btn_confirm = FluentButton(tr(lang, "ad_confirm_download"), variant="accent", icon_name="download")
         self.btn_confirm.setMinimumHeight(30)
         self.btn_confirm.setMinimumWidth(145)
         self.btn_confirm.clicked.connect(self.accept)
