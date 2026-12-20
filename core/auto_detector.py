@@ -29,6 +29,10 @@ YOUTUBE_URL_RE = re.compile(
     r"https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?[^\s\"'<>]+|playlist\?[^\s\"'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s\"'<>]*)?)",
     re.IGNORECASE,
 )
+SOUNDCLOUD_URL_RE = re.compile(
+    r"https?://(?:(?:(?:www|m)\.)?soundcloud\.com/(?!discover\b|stream\b|charts\b|upload\b|search\b|settings\b|notifications\b|messages\b|you\b|people\b|pro\b|pages\b|terms-of-use\b|privacy\b)[A-Za-z0-9_-]+/(?:sets/)?[A-Za-z0-9_.-]+(?:\?[^\s\"'<>]*)?|on\.soundcloud\.com/[A-Za-z0-9]+(?:\?[^\s\"'<>]*)?)",
+    re.IGNORECASE,
+)
 
 BROWSER_EXES = {
     "chrome.exe",
@@ -186,6 +190,11 @@ def extract_media_url(text: str) -> tuple[str, str] | None:
         url = yt_match.group(0).rstrip(").,;'\"")
         return url, "youtube"
 
+    sc_match = SOUNDCLOUD_URL_RE.search(raw)
+    if sc_match:
+        url = sc_match.group(0).rstrip(").,;'\"")
+        return url, "soundcloud"
+
     return None
 
 
@@ -199,7 +208,7 @@ using System.Windows.Automation;
 public static class SvUiaScanner
 {
     private static readonly Regex MediaRegex = new Regex(
-        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:track|album|playlist)/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?|spotify:(?:track|album|playlist):[A-Za-z0-9]{22}|(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?[^\s""'<>]+|playlist\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?)",
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:track|album|playlist)/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?|spotify:(?:track|album|playlist):[A-Za-z0-9]{22}|(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?[^\s""'<>]+|playlist\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?|(?:www\.|m\.)?soundcloud\.com/(?!discover\b|stream\b|charts\b|upload\b|search\b|settings\b|notifications\b|messages\b|you\b|people\b|pro\b|pages\b|terms-of-use\b|privacy\b)[A-Za-z0-9_-]+/(?:sets/)?[A-Za-z0-9_.-]+(?:\?[^\s""'<>]+)?|on\.soundcloud\.com/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?)",
         RegexOptions.Compiled
     );
 
