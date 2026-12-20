@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-"""StreamVault — Single-file launcher, builder, and auto-updater."""
 from __future__ import annotations
 
 import base64
@@ -19,7 +17,6 @@ from pathlib import Path
 REPO_RAW_MAIN_URL = "https://raw.githubusercontent.com/toppyfarter/streamvault/main/main.py"
 FFMPEG_URLS = [
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
 ]
 REQUIRED_PACKAGES = [
     "PySide6>=6.7.0",
@@ -1541,7 +1538,6 @@ yciNxT3QBf1458u/yXlUlf7dxSu9b+g2mZLYnnnwvwBLbU2l
 
 
 def _hide_console() -> None:
-    """Hide the Windows console window."""
     if os.name != "nt":
         return
     try:
@@ -1549,7 +1545,7 @@ def _hide_console() -> None:
 
         hwnd = ctypes.windll.kernel32.GetConsoleWindow()
         if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+            ctypes.windll.user32.ShowWindow(hwnd, 0)
     except Exception:
         pass
 
@@ -1585,7 +1581,7 @@ def _download_file(url: str, dest: Path) -> None:
 
 
 def ensure_ffmpeg() -> None:
-    print("[2/2] Checking FFmpeg binaries...")
+    print("aaaa")
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = BIN_DIR / "ffmpeg.exe"
     ffprobe_exe = BIN_DIR / "ffprobe.exe"
@@ -1607,7 +1603,7 @@ def ensure_ffmpeg() -> None:
                 print(f"Mirror failed ({exc}), trying next...")
 
         if not downloaded or not zip_path.is_file():
-            raise RuntimeError("Failed to download FFmpeg binaries from all mirrors.")
+            raise RuntimeError("failed to dl ffmpeg")
 
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.namelist():
@@ -1617,7 +1613,7 @@ def ensure_ffmpeg() -> None:
                         shutil.copyfileobj(src_f, dst_f)
 
     if not (ffmpeg_exe.is_file() and ffprobe_exe.is_file()):
-        raise RuntimeError("FFmpeg archive did not contain ffmpeg.exe and ffprobe.exe.")
+        raise RuntimeError("fuck you nigga dih")
     print(f"FFmpeg extracted to {BIN_DIR}")
 
 
@@ -1633,7 +1629,6 @@ def _extract_bundle(target_dir: Path) -> None:
 
 
 def _check_and_update_self() -> None:
-    """Check GitHub main/main.py for a newer version; if found, update and relaunch."""
     if getattr(sys, "frozen", False):
         return
     try:
@@ -1651,7 +1646,7 @@ def _check_and_update_self() -> None:
         local_bytes = MAIN_FILE.read_bytes()
         if hashlib.sha256(remote_bytes).hexdigest() != hashlib.sha256(local_bytes).hexdigest():
             MAIN_FILE.write_bytes(remote_bytes)
-            creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+            creationflags = 0x08000000 if os.name == "nt" else 0 
             subprocess.Popen(
                 [sys.executable, str(MAIN_FILE), "--run-app"],
                 creationflags=creationflags,
@@ -1729,7 +1724,6 @@ def build_app() -> None:
 
 
 def run_app() -> None:
-    # Ensure FFmpeg bin dir is on PATH
     if BIN_DIR.is_dir():
         os.environ["PATH"] = str(BIN_DIR) + os.pathsep + os.environ.get("PATH", "")
 
