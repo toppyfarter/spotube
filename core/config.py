@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "StreamVault"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_PUBLISHER = "StreamVault"
 
 
@@ -67,6 +67,12 @@ class AppConfig:
     search_style: str = "strict"
     strict_spotify_match: bool = True
     log_verbose: bool = False
+    log_autoscroll: bool = True
+    nav_compact: bool = False
+    active_tab: int = 0
+    window_width: int = 1080
+    window_height: int = 790
+    window_maximized: bool = False
 
     def __post_init__(self) -> None:
         if not self.download_dir:
@@ -76,6 +82,18 @@ class AppConfig:
         if self.search_style not in ("simple", "strict"):
             self.search_style = "strict" if self.strict_spotify_match else "simple"
         self.strict_spotify_match = self.search_style == "strict"
+        try:
+            self.active_tab = max(0, min(2, int(self.active_tab)))
+        except (TypeError, ValueError):
+            self.active_tab = 0
+        try:
+            self.window_width = max(960, int(self.window_width))
+        except (TypeError, ValueError):
+            self.window_width = 1080
+        try:
+            self.window_height = max(700, int(self.window_height))
+        except (TypeError, ValueError):
+            self.window_height = 790
 
     def effective_download_config(self, is_spotify: bool = False) -> "AppConfig":
         """Return balanced default settings when in 'default' tier, or full custom settings in 'advanced'."""
@@ -99,6 +117,12 @@ class AppConfig:
             search_style="strict",
             strict_spotify_match=True,
             log_verbose=self.log_verbose,
+            log_autoscroll=self.log_autoscroll,
+            nav_compact=self.nav_compact,
+            active_tab=self.active_tab,
+            window_width=self.window_width,
+            window_height=self.window_height,
+            window_maximized=self.window_maximized,
         )
 
     @classmethod
@@ -127,4 +151,17 @@ class AppConfig:
     def save(self) -> None:
         self.strict_spotify_match = self.search_style == "strict"
         path = self.config_path()
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        payload = json.dumps(asdict(self), indent=2)
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError:
+            try:
+                path.write_text(payload, encoding="utf-8")
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
