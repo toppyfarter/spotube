@@ -1,2 +1,4 @@
-# StreamVault
+## StreamVault
 A Windows 11 Spotify & YouTube downloader built with PySide6
+
+# NOTE:IF YOU WANT TO USE THE PYTHON SCRIPT, GO [HERE](https://github.com/toppyfarter/streamvault/main) ,THE MAIN SOURCE YOU SEE IS ONLY FOR BUILDING,DIGGING PURPOSE
