@@ -64,6 +64,7 @@ try:
         QThread,
         QTimer,
         QUrl,
+        QEvent,
         Signal,
     )
 except ImportError as _qt_exc:
@@ -79,7 +80,18 @@ except ImportError as _qt_exc:
             0x10,
         )
     raise
-from PySide6.QtGui import QDesktopServices, QFont, QPainter, QPainterPath, QPixmap, QTextCursor
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -91,7 +103,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QScrollArea,
+    QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -154,6 +168,7 @@ from ui.fluent import (
     NavRail,
     NavRailButton,
     SlideFadeStackedWidget,
+    apply_win11_dwm,
 )
 from ui.language_picker import LanguageSearchPicker
 
@@ -275,19 +290,51 @@ def _set_close_button_enabled(win: QWidget, enabled: bool) -> None:
         pass
 
 
+def _icon_tile(icon_name: str, tile_size: int = 34, icon_size: int = 18) -> QFrame:
+    tile = QFrame()
+    tile.setObjectName("IconTile")
+    tile.setFixedSize(tile_size, tile_size)
+    lay = QHBoxLayout(tile)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setAlignment(Qt.AlignCenter)
+    lay.addWidget(FluentIconLabel(icon_name, size=icon_size, accent=True))
+    return tile
+
+
+def _make_tray_icon(theme: str = "dark") -> QIcon:
+    size = 64
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    p = PALETTES.get(theme, PALETTES["dark"])
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(p["accent"]))
+    painter.drawRoundedRect(4, 4, size - 8, size - 8, 16, 16)
+    arrow = QPainterPath()
+    arrow.moveTo(26, 20)
+    arrow.lineTo(44, 32)
+    arrow.lineTo(26, 44)
+    arrow.closeSubpath()
+    painter.setBrush(QColor(p["accent_text"]))
+    painter.drawPath(arrow)
+    painter.end()
+    return QIcon(pm)
+
+
 class CloseConfirmDialog(QDialog):
-    """Prompt shown when clicking the main window close button: Minimize or Fully Close."""
+    """Prompt shown when closing the window: Minimize to system tray or Close completely."""
 
     def __init__(self, theme_mode: str = "dark", lang: str = "en", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.choice: str = ""
+        self._theme_mode = theme_mode
         self.setWindowTitle(tr(lang, "close_dlg_title"))
         self.setWindowFlags(
-            (Qt.Window | Qt.WindowTitleHint | Qt.CustomizeWindowHint | Qt.WindowStaysOnTopHint)
-            & ~Qt.WindowCloseButtonHint
+            Qt.Dialog | Qt.WindowTitleHint | Qt.WindowCloseButtonHint | Qt.WindowStaysOnTopHint
         )
         self.setWindowModality(Qt.NonModal)
-        self.setFixedSize(360, 148)
+        self.setFixedSize(410, 176)
 
         p = PALETTES.get(theme_mode, PALETTES["dark"])
         self.setStyleSheet(
@@ -295,46 +342,68 @@ class CloseConfirmDialog(QDialog):
             QDialog {{
                 background-color: {p['bg']};
                 color: {p['text']};
+                font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
+            }}
+            QFrame#DlgFooter {{
+                background-color: {p['content_bg']};
+                border-top: 1px solid {p['border']};
             }}
             QLabel {{
                 color: {p['text']};
                 background: transparent;
             }}
+            QLabel#DlgTitle {{
+                font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", sans-serif;
+                font-size: 16px;
+                font-weight: 600;
+            }}
             QLabel#MutedLabel {{
-                color: {p['text_muted']};
-                font-size: 12px;
+                color: {p['text_sec']};
+                font-size: 12.5px;
             }}
             """
         )
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        body = QWidget()
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(24, 22, 24, 18)
+        body_lay.setSpacing(8)
 
         title_lbl = QLabel(tr(lang, "close_dlg_title"))
-        title_lbl.setStyleSheet("font-size: 14px; font-weight: 700;")
-        root.addWidget(title_lbl)
+        title_lbl.setObjectName("DlgTitle")
+        body_lay.addWidget(title_lbl)
 
         msg_lbl = QLabel(tr(lang, "close_dlg_msg"))
         msg_lbl.setObjectName("MutedLabel")
         msg_lbl.setWordWrap(True)
-        root.addWidget(msg_lbl, 1)
+        body_lay.addWidget(msg_lbl, 1)
+        outer.addWidget(body, 1)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
-        btn_row.addStretch(1)
+        footer = QFrame()
+        footer.setObjectName("DlgFooter")
+        btn_row = QHBoxLayout(footer)
+        btn_row.setContentsMargins(20, 14, 20, 14)
+        btn_row.setSpacing(10)
 
         self.btn_minimize = FluentButton(tr(lang, "close_dlg_minimize"), variant="standard")
-        self.btn_minimize.setMinimumHeight(32)
+        self.btn_minimize.setMinimumHeight(34)
         self.btn_minimize.clicked.connect(self._on_minimize)
 
         self.btn_quit = FluentButton(tr(lang, "close_dlg_quit"), variant="accent")
-        self.btn_quit.setMinimumHeight(32)
+        self.btn_quit.setMinimumHeight(34)
         self.btn_quit.clicked.connect(self._on_quit)
 
-        btn_row.addWidget(self.btn_minimize)
-        btn_row.addWidget(self.btn_quit)
-        root.addLayout(btn_row)
+        btn_row.addWidget(self.btn_minimize, 1)
+        btn_row.addWidget(self.btn_quit, 1)
+        outer.addWidget(footer)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_win11_dwm(self, "light" if self._theme_mode == "light" else "dark")
 
     def _on_minimize(self) -> None:
         self.choice = "minimize"
@@ -345,8 +414,8 @@ class CloseConfirmDialog(QDialog):
         self.accept()
 
     def reject(self) -> None:
-        # Force user to pick Minimize or Close
-        pass
+        self.choice = ""
+        super().reject()
 
 
 def _is_youtube_url(url: str) -> bool:
@@ -812,7 +881,8 @@ class StreamVaultApp(FluentWindow):
         initial_lang = resolve_language(self.cfg.language, self._detected_lang)
         super().__init__(tr(initial_lang, "win_title", app=APP_NAME), theme=self.cfg.theme)
         self.setMinimumSize(960, 700)
-        self.resize(1080, 790)
+        self.resize(self.cfg.window_width, self.cfg.window_height)
+        self.setWindowIcon(_make_tray_icon(self.theme_mode))
 
         self._inspect_thread: QThread | None = None
         self._dl_thread: QThread | None = None
@@ -845,13 +915,77 @@ class StreamVaultApp(FluentWindow):
         self._auto_detect_timer.setInterval(2600)
         self._auto_detect_timer.timeout.connect(self._poll_auto_detect)
 
+        self._geom_save_timer = QTimer(self)
+        self._geom_save_timer.setSingleShot(True)
+        self._geom_save_timer.setInterval(400)
+        self._geom_save_timer.timeout.connect(self._save_window_state)
+
+        self._setup_tray_icon()
         self._build_ui()
         self._sync_from_config()
         self._retranslate_ui()
+        if self.cfg.window_maximized:
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
         self._start_geo_locale()
         if self.cfg.auto_detect_enabled:
             self._auto_detect_timer.start()
         self._append_log("INFO", "SYSTEM", f"{APP_NAME} v{APP_VERSION} initialized and ready.")
+
+    def _setup_tray_icon(self) -> None:
+        self._tray_icon: QSystemTrayIcon | None = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(_make_tray_icon(self.theme_mode), self)
+        tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        self._tray_open_action = QAction("Open", self)
+        self._tray_open_action.triggered.connect(self._restore_from_tray)
+        self._tray_quit_action = QAction(self._t("close_dlg_quit"), self)
+        self._tray_quit_action.triggered.connect(self._quit_from_tray)
+        menu.addAction(self._tray_open_action)
+        menu.addSeparator()
+        menu.addAction(self._tray_quit_action)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        if self.cfg.window_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self) -> None:
+        self._force_close = True
+        self.close()
+
+    def _save_window_state(self) -> None:
+        if getattr(self, "_loading", False):
+            return
+        is_max = self.isMaximized()
+        self.cfg.window_maximized = is_max
+        if not is_max and self.isVisible():
+            self.cfg.window_width = max(960, self.width())
+            self.cfg.window_height = max(700, self.height())
+        self.cfg.save()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "_geom_save_timer") and not getattr(self, "_loading", False):
+            self._geom_save_timer.start()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "_geom_save_timer"):
+            if not getattr(self, "_loading", False):
+                self._geom_save_timer.start()
 
     def _active_lang(self) -> str:
         return resolve_language(self.cfg.language, self._detected_lang)
@@ -952,10 +1086,16 @@ class StreamVaultApp(FluentWindow):
         self.brand_wrap.setVisible(not compact)
         self.dep_card.setVisible(not compact)
         self.nav_rail.snapIndicator()
+        if not getattr(self, "_loading", False):
+            self.cfg.nav_compact = compact
+            self.cfg.save()
 
     def _on_nav_clicked(self, idx: int) -> None:
         self.nav_rail.animateIndicatorTo(idx)
         self.pages.setCurrentIndex(idx)
+        if not getattr(self, "_loading", False):
+            self.cfg.active_tab = max(0, min(2, idx))
+            self.cfg.save()
 
     def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
         scroll = QScrollArea()
@@ -988,15 +1128,18 @@ class StreamVaultApp(FluentWindow):
 
         url_row = QHBoxLayout()
         url_row.setSpacing(8)
-        url_row.addWidget(FluentIconLabel("link", size=17, accent=True))
+        url_row.addWidget(_icon_tile("link", tile_size=36, icon_size=17))
         self.url_input = QLineEdit()
+        self.url_input.setFixedHeight(40)
         self.url_input.setClearButtonEnabled(True)
         self.url_input.textChanged.connect(self._on_url_changed)
         self.url_input.returnPressed.connect(self._fetch_info)
 
         self.btn_paste = FluentButton("", icon_name="paste")
+        self.btn_paste.setMinimumHeight(40)
         self.btn_paste.clicked.connect(self._paste_url)
         self.btn_fetch = FluentButton("", icon_name="search")
+        self.btn_fetch.setMinimumHeight(40)
         self.btn_fetch.clicked.connect(self._fetch_info)
         self.inspect_spinner = FluentSpinner(18)
         self.inspect_spinner.setVisible(False)
@@ -1141,8 +1284,8 @@ class StreamVaultApp(FluentWindow):
         fmt_lay.setSpacing(12)
 
         fmt_hdr_row = QHBoxLayout()
-        fmt_hdr_row.setSpacing(8)
-        fmt_hdr_row.addWidget(FluentIconLabel("sliders", size=16, accent=True))
+        fmt_hdr_row.setSpacing(10)
+        fmt_hdr_row.addWidget(_icon_tile("sliders", tile_size=28, icon_size=15))
         self.fmt_header_lbl = QLabel()
         self.fmt_header_lbl.setObjectName("SectionTitle")
         fmt_hdr_row.addWidget(self.fmt_header_lbl)
@@ -1346,7 +1489,8 @@ class StreamVaultApp(FluentWindow):
 
         self.tog_log_autoscroll_lbl = QLabel()
         self.tog_log_autoscroll_lbl.setObjectName("MutedLabel")
-        self.tog_log_autoscroll = FluentToggle(checked=True)
+        self.tog_log_autoscroll = FluentToggle(checked=self.cfg.log_autoscroll)
+        self.tog_log_autoscroll.toggled.connect(self._save_ui_to_config)
         log_toolbar.addWidget(self.tog_log_autoscroll_lbl)
         log_toolbar.addWidget(self.tog_log_autoscroll)
 
@@ -1475,7 +1619,7 @@ class StreamVaultApp(FluentWindow):
 
         theme_row = QHBoxLayout()
         theme_row.setSpacing(14)
-        theme_row.addWidget(FluentIconLabel("moon", size=20, accent=True))
+        theme_row.addWidget(_icon_tile("moon"))
         t_text = QVBoxLayout()
         t_text.setSpacing(2)
         self.set_dark_title = QLabel()
@@ -1494,7 +1638,7 @@ class StreamVaultApp(FluentWindow):
 
         lang_row = QHBoxLayout()
         lang_row.setSpacing(14)
-        lang_row.addWidget(FluentIconLabel("globe", size=20, accent=True))
+        lang_row.addWidget(_icon_tile("globe"))
         l_text = QVBoxLayout()
         l_text.setSpacing(2)
         self.set_lang_title = QLabel()
@@ -1515,7 +1659,7 @@ class StreamVaultApp(FluentWindow):
 
         strict_row = QHBoxLayout()
         strict_row.setSpacing(14)
-        strict_row.addWidget(FluentIconLabel("audio", size=20, accent=True))
+        strict_row.addWidget(_icon_tile("audio"))
         s_text = QVBoxLayout()
         s_text.setSpacing(2)
         self.set_strict_title = QLabel()
@@ -1538,7 +1682,7 @@ class StreamVaultApp(FluentWindow):
 
         auto_det_row = QHBoxLayout()
         auto_det_row.setSpacing(14)
-        auto_det_row.addWidget(FluentIconLabel("link", size=20, accent=True))
+        auto_det_row.addWidget(_icon_tile("link"))
         ad_text = QVBoxLayout()
         ad_text.setSpacing(2)
         self.set_autodetect_title = QLabel("Auto-Detect Links (Browser & Spotify App)")
@@ -1740,6 +1884,8 @@ class StreamVaultApp(FluentWindow):
         self.cfg_title_lbl.setText(self._t("set_cfg_title"))
         self.btn_repair.setText(self._t("btn_repair"))
         self.about_lbl.setText(self._t("about_text", app=APP_NAME, ver=APP_VERSION))
+        if getattr(self, "_tray_icon", None) is not None and hasattr(self, "_tray_quit_action"):
+            self._tray_quit_action.setText(self._t("close_dlg_quit"))
         self._refresh_dep_status()
 
     def _refresh_dep_status(self) -> None:
@@ -1773,6 +1919,19 @@ class StreamVaultApp(FluentWindow):
         self.tog_thumb.setChecked(self.cfg.embed_thumbnail)
         self.tog_meta.setChecked(self.cfg.embed_metadata)
         self.tog_log_verbose.setChecked(self.cfg.log_verbose)
+        self.tog_log_autoscroll.setChecked(self.cfg.log_autoscroll)
+
+        if self.cfg.nav_compact != self.nav_rail.isCompact():
+            self.nav_rail.setCompact(self.cfg.nav_compact, animate=False)
+            self.brand_wrap.setVisible(not self.cfg.nav_compact)
+            self.dep_card.setVisible(not self.cfg.nav_compact)
+
+        saved_tab = max(0, min(2, self.cfg.active_tab))
+        btn = self.nav_group.button(saved_tab)
+        if btn is not None:
+            btn.setChecked(True)
+        self.pages.setCurrentIndex(saved_tab)
+        QTimer.singleShot(0, self.nav_rail.snapIndicator)
 
         style = self.cfg.search_style if self.cfg.search_style in ("simple", "strict") else "strict"
         s_idx = self.dl_search_style_combo.findData(style)
@@ -1952,6 +2111,9 @@ class StreamVaultApp(FluentWindow):
         self.cfg.embed_metadata = self.tog_meta.isChecked()
         self.cfg.search_style = str(self.dl_search_style_combo.currentData() or "strict")
         self.cfg.log_verbose = self.tog_log_verbose.isChecked()
+        self.cfg.log_autoscroll = self.tog_log_autoscroll.isChecked()
+        self.cfg.nav_compact = self.nav_rail.isCompact()
+        self.cfg.active_tab = max(0, min(2, self.pages.currentIndex()))
         self.cfg.save()
 
     def _on_url_changed(self, text: str) -> None:
@@ -2009,6 +2171,10 @@ class StreamVaultApp(FluentWindow):
         self.cfg.theme = theme
         self.cfg.save()
         self.apply_theme(theme)
+        icon = _make_tray_icon(theme)
+        self.setWindowIcon(icon)
+        if getattr(self, "_tray_icon", None) is not None:
+            self._tray_icon.setIcon(icon)
         self.lang_picker.refreshTheme()
         self.info_bar._refresh_style()
         self._rerender_logs()
@@ -2619,7 +2785,17 @@ class StreamVaultApp(FluentWindow):
         _set_close_button_enabled(self, True)
         choice = dlg.choice if dlg is not None else ""
         if choice == "minimize":
-            self.showMinimized()
+            if self._tray_icon is not None and QSystemTrayIcon.isSystemTrayAvailable():
+                self.hide()
+                self._tray_icon.show()
+                self._tray_icon.showMessage(
+                    APP_NAME,
+                    f"{APP_NAME} is running in the system tray.",
+                    QSystemTrayIcon.Information,
+                    2500,
+                )
+            else:
+                self.showMinimized()
         elif choice == "quit":
             self._force_close = True
             self.close()
@@ -2627,8 +2803,8 @@ class StreamVaultApp(FluentWindow):
     def closeEvent(self, event) -> None:
         if not self._force_close:
             event.ignore()
+            _set_close_button_enabled(self, False)
             if self._close_prompt_active:
-                _set_close_button_enabled(self, False)
                 if self._close_dialog is not None:
                     self._close_dialog.raise_()
                     self._close_dialog.activateWindow()
@@ -2642,6 +2818,11 @@ class StreamVaultApp(FluentWindow):
             dlg.activateWindow()
             return
 
+        self._geom_save_timer.stop()
+        self._save_window_state()
+        self._save_ui_to_config()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
         self._cancel_event.set()
         self._auto_detect_timer.stop()
         self._auto_inspect_timer.stop()
@@ -2682,8 +2863,6 @@ def main() -> None:
         except Exception:
             sys.excepthook(*sys.exc_info())
             app.quit()
-        finally:
-            app.setQuitOnLastWindowClosed(True)
 
     updater = UpdateWindow(cfg=cfg, force_repair=False, on_continue=_launch_main)
     updater.show()
