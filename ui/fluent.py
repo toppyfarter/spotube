@@ -49,29 +49,29 @@ ThemeMode = Literal["dark", "light"]
 
 PALETTES: dict[str, dict[str, str]] = {
     "dark": {
-        "bg": "#202020",
-        "nav_bg": "#202020",
-        "content_bg": "#272727",
-        "card": "#2D2D2D",
+        "bg": "#161616",
+        "nav_bg": "#161616",
+        "content_bg": "#202020",
+        "card": "#2B2B2B",
         "card_hover": "#333333",
-        "card_alt": "#323232",
-        "input_bg": "#242424",
-        "border": "#383838",
+        "card_alt": "#262626",
+        "input_bg": "#1D1D1D",
+        "border": "#353535",
         "border_strong": "#484848",
-        "border_highlight": "#4F4F4F",
-        "divider": "#363636",
+        "border_highlight": "#5A5A5A",
+        "divider": "#383838",
         "text": "#FFFFFF",
         "text_sec": "#CFCFCF",
-        "text_muted": "#9A9A9A",
+        "text_muted": "#9E9E9E",
         "accent": "#60CDFF",
-        "accent_hover": "#52BFEF",
-        "accent_pressed": "#42AEDB",
+        "accent_hover": "#54C0F0",
+        "accent_pressed": "#44B0DC",
         "accent_text": "#000000",
-        "accent_subtle": "#1E3542",
-        "btn_bg": "#363636",
+        "accent_subtle": "#1A3342",
+        "btn_bg": "#353535",
         "btn_hover": "#404040",
-        "btn_pressed": "#2E2E2E",
-        "btn_border": "#464646",
+        "btn_pressed": "#2C2C2C",
+        "btn_border": "#484848",
         "danger": "#FF99A4",
         "danger_solid": "#E85564",
         "danger_bg": "#442726",
@@ -79,37 +79,37 @@ PALETTES: dict[str, dict[str, str]] = {
         "success_bg": "#253B24",
         "warning": "#FCE100",
         "warning_bg": "#433519",
-        "info_bg": "#253340",
-        "nav_hover": "#2C2C2C",
-        "nav_active": "#333333",
-        "seg_bg": "#222222",
+        "info_bg": "#20313E",
+        "nav_hover": "#242424",
+        "nav_active": "#2D2D2D",
+        "seg_bg": "#1A1A1A",
         "seg_pill": "#383838",
-        "scroll_thumb": "#555555",
+        "scroll_thumb": "#5A5A5A",
     },
     "light": {
-        "bg": "#F3F3F3",
-        "nav_bg": "#F3F3F3",
-        "content_bg": "#F9F9F9",
+        "bg": "#EAEAEA",
+        "nav_bg": "#EAEAEA",
+        "content_bg": "#F6F6F6",
         "card": "#FFFFFF",
-        "card_hover": "#F6F6F6",
-        "card_alt": "#F5F5F5",
+        "card_hover": "#F8F8F8",
+        "card_alt": "#F2F2F2",
         "input_bg": "#FFFFFF",
-        "border": "#E5E5E5",
-        "border_strong": "#CFCFCF",
+        "border": "#E1E1E1",
+        "border_strong": "#C8C8C8",
         "border_highlight": "#FFFFFF",
-        "divider": "#EAEAEA",
+        "divider": "#E8E8E8",
         "text": "#1A1A1A",
-        "text_sec": "#5D5D5D",
-        "text_muted": "#858585",
+        "text_sec": "#5A5A5A",
+        "text_muted": "#828282",
         "accent": "#0067C0",
         "accent_hover": "#005FB8",
         "accent_pressed": "#0053A0",
         "accent_text": "#FFFFFF",
-        "accent_subtle": "#EBF3FC",
+        "accent_subtle": "#E6F0FA",
         "btn_bg": "#FBFBFB",
-        "btn_hover": "#F3F3F3",
-        "btn_pressed": "#EAEAEA",
-        "btn_border": "#DCDCDC",
+        "btn_hover": "#F2F2F2",
+        "btn_pressed": "#E8E8E8",
+        "btn_border": "#D8D8D8",
         "danger": "#C42B1C",
         "danger_solid": "#C42B1C",
         "danger_bg": "#FDE7E9",
@@ -117,12 +117,12 @@ PALETTES: dict[str, dict[str, str]] = {
         "success_bg": "#DFF6DD",
         "warning": "#9D5D00",
         "warning_bg": "#FFF4CE",
-        "info_bg": "#EBF3FC",
-        "nav_hover": "#EAEAEA",
-        "nav_active": "#E4E4E4",
-        "seg_bg": "#EDEDED",
+        "info_bg": "#E6F0FA",
+        "nav_hover": "#DFDFDF",
+        "nav_active": "#FFFFFF",
+        "seg_bg": "#E6E6E6",
         "seg_pill": "#FFFFFF",
-        "scroll_thumb": "#BDBDBD",
+        "scroll_thumb": "#B8B8B8",
     },
 }
 
@@ -373,7 +373,12 @@ def build_qss(theme: ThemeMode) -> str:
         background-color: {p['content_bg']};
         border-top: 1px solid {p['border']};
         border-left: 1px solid {p['border']};
-        border-top-left-radius: 10px;
+        border-top-left-radius: 12px;
+    }}
+    QFrame#IconTile {{
+        background-color: {p['accent_subtle']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
     }}
     QFrame#CardDivider {{
         background-color: {p['divider']};
@@ -383,9 +388,10 @@ def build_qss(theme: ThemeMode) -> str:
     }}
     QLabel#PageTitle {{
         font-family: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", sans-serif;
-        font-size: 26px;
+        font-size: 28px;
         font-weight: 600;
         color: {p['text']};
+        letter-spacing: -0.3px;
     }}
     QLabel#SectionTitle {{
         font-size: 14px;
@@ -410,8 +416,8 @@ def build_qss(theme: ThemeMode) -> str:
         color: {p['text']};
         border: 1px solid {p['border_strong']};
         border-bottom: 2px solid {p['text_muted']};
-        border-radius: 6px;
-        padding: 7px 11px;
+        border-radius: 8px;
+        padding: 8px 13px;
         font-size: 13px;
         selection-background-color: {p['accent']};
         selection-color: {p['accent_text']};
@@ -479,13 +485,16 @@ def build_qss(theme: ThemeMode) -> str:
     }}
     QScrollBar:vertical {{
         background: transparent;
-        width: 8px;
-        margin: 4px 2px 4px 2px;
+        width: 6px;
+        margin: 6px 2px 6px 2px;
     }}
     QScrollBar::handle:vertical {{
         background: {p['scroll_thumb']};
-        border-radius: 4px;
-        min-height: 28px;
+        border-radius: 3px;
+        min-height: 32px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {p['text_muted']};
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         height: 0px;
@@ -747,11 +756,14 @@ class FluentCard(QFrame):
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         painter.setPen(QPen(border, 1.0))
         painter.setBrush(fill)
-        painter.drawRoundedRect(rect, 8.0, 8.0)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
 
         if theme == "dark":
-            painter.setPen(QPen(QColor(255, 255, 255, 13), 1.0))
-            painter.drawLine(QPointF(9.0, 1.5), QPointF(self.width() - 9.0, 1.5))
+            painter.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+            painter.drawLine(QPointF(11.0, 1.5), QPointF(self.width() - 11.0, 1.5))
+        else:
+            painter.setPen(QPen(QColor(0, 0, 0, 22), 1.0))
+            painter.drawLine(QPointF(11.0, self.height() - 1.0), QPointF(self.width() - 11.0, self.height() - 1.0))
 
 
 class FluentButton(QPushButton):
@@ -1835,7 +1847,7 @@ class NavRail(QFrame):
         self.setFixedWidth(expanded_width)
 
         self._pill_y = 0.0
-        self._pill_h = 18.0
+        self._pill_h = 16.0
         self._pill_visible = False
 
         self._pill_y_anim = QPropertyAnimation(self, b"pill_y", self)
@@ -1890,14 +1902,21 @@ class NavRail(QFrame):
         self._pill_y_anim.setEndValue(target_y)
         self._pill_y_anim.start()
 
-    def toggleCompact(self) -> None:
-        self._is_compact = not self._is_compact
+    def setCompact(self, compact: bool, animate: bool = True) -> None:
+        self._is_compact = bool(compact)
         for btn in self._buttons:
             btn.setCompact(self._is_compact)
+        target_w = self._compact_width if self._is_compact else self._expanded_width
         self._width_anim.stop()
-        self._width_anim.setStartValue(self.width())
-        self._width_anim.setEndValue(self._compact_width if self._is_compact else self._expanded_width)
-        self._width_anim.start()
+        if animate:
+            self._width_anim.setStartValue(self.width())
+            self._width_anim.setEndValue(target_w)
+            self._width_anim.start()
+        else:
+            self.setFixedWidth(target_w)
+
+    def toggleCompact(self) -> None:
+        self.setCompact(not self._is_compact, animate=True)
 
     def isCompact(self) -> bool:
         return self._is_compact
@@ -1912,8 +1931,7 @@ class NavRail(QFrame):
         p = PALETTES[theme]
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(p["accent"]))
-        # Signature 3px floating indicator pill
-        painter.drawRoundedRect(QRectF(14.0, self._pill_y, 3.2, self._pill_h), 1.6, 1.6)
+        painter.drawRoundedRect(QRectF(10.0, self._pill_y, 3.0, self._pill_h), 1.5, 1.5)
 
 
 class SlideFadeStackedWidget(QStackedWidget):
