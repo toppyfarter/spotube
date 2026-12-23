@@ -2223,14 +2223,129 @@ class FluentWindow(QMainWindow):
         self.update()
 
 
+def animate_window_fade_in(widget: QWidget, duration_ms: int = 160, target_opacity: float = 1.0) -> None:
+    """Smoothly fade in a top-level dialog, popup, or overlay window."""
+    try:
+        existing = getattr(widget, "_fade_in_anim", None)
+        if existing is not None:
+            existing.stop()
+        widget.setWindowOpacity(0.0)
+        anim = QPropertyAnimation(widget, b"windowOpacity", widget)
+        anim.setDuration(max(60, int(duration_ms)))
+        anim.setStartValue(0.0)
+        anim.setEndValue(float(target_opacity))
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        widget._fade_in_anim = anim  # type: ignore[attr-defined]
+        anim.start()
+    except Exception:
+        try:
+            widget.setWindowOpacity(float(target_opacity))
+        except Exception:
+            pass
+
+
+def animate_fade_visibility(widget: QWidget, visible: bool, duration_ms: int = 180) -> None:
+    """Smoothly animate widget opacity when showing or hiding in-place UI panels."""
+    if visible == widget.isVisible() and not hasattr(widget, "_vis_anim_active"):
+        return
+    try:
+        old_anim = getattr(widget, "_vis_anim", None)
+        if old_anim is not None:
+            old_anim.stop()
+        effect = widget.graphicsEffect()
+        if not isinstance(effect, QGraphicsOpacityEffect):
+            effect = QGraphicsOpacityEffect(widget)
+            widget.setGraphicsEffect(effect)
+        start_op = effect.opacity() if widget.isVisible() else 0.0
+        end_op = 1.0 if visible else 0.0
+        if visible:
+            effect.setOpacity(start_op)
+            widget.setVisible(True)
+        anim = QPropertyAnimation(effect, b"opacity", widget)
+        anim.setDuration(max(60, int(duration_ms)))
+        anim.setStartValue(start_op)
+        anim.setEndValue(end_op)
+        anim.setEasingCurve(QEasingCurve.OutCubic if visible else QEasingCurve.InCubic)
+        widget._vis_anim = anim  # type: ignore[attr-defined]
+        widget._vis_anim_active = True  # type: ignore[attr-defined]
+
+        def _done() -> None:
+            if not visible:
+                widget.setVisible(False)
+            effect.setOpacity(1.0)
+            widget.setGraphicsEffect(None)
+            if hasattr(widget, "_vis_anim_active"):
+                delattr(widget, "_vis_anim_active")
+
+        anim.finished.connect(_done)
+        anim.start()
+    except Exception:
+        widget.setVisible(visible)
+
+
 class FluentCheckBox(QCheckBox):
-    """Crisp WinUI 3 CheckBox with vector checkmark and smooth hover."""
+    """Crisp WinUI 3 CheckBox with smooth animated hover fill and checkmark reveal."""
 
     def __init__(self, text: str = "", checked: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
+        self._hover_t = 0.0
+        self._check_t = 1.0 if checked else 0.0
+
+        self._hover_anim = QPropertyAnimation(self, b"hover_t", self)
+        self._hover_anim.setDuration(140)
+        self._hover_anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        self._check_anim = QPropertyAnimation(self, b"check_t", self)
+        self._check_anim.setDuration(170)
+        self._check_anim.setEasingCurve(QEasingCurve.OutCubic)
+
         self.setChecked(checked)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(26)
+        self.toggled.connect(self._animate_check)
+
+    def get_hover_t(self) -> float:
+        return self._hover_t
+
+    def set_hover_t(self, val: float) -> None:
+        self._hover_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    hover_t = Property(float, get_hover_t, set_hover_t)
+
+    def get_check_t(self) -> float:
+        return self._check_t
+
+    def set_check_t(self, val: float) -> None:
+        self._check_t = max(0.0, min(1.0, float(val)))
+        self.update()
+
+    check_t = Property(float, get_check_t, set_check_t)
+
+    def _animate_check(self, checked: bool) -> None:
+        self._check_anim.stop()
+        self._check_anim.setStartValue(self._check_t)
+        self._check_anim.setEndValue(1.0 if checked else 0.0)
+        if self.isVisible():
+            self._check_anim.start()
+        else:
+            self._check_t = 1.0 if checked else 0.0
+            self.update()
+
+    def enterEvent(self, event) -> None:
+        if self.isEnabled():
+            self._hover_anim.stop()
+            self._hover_anim.setStartValue(self._hover_t)
+            self._hover_anim.setEndValue(1.0)
+            self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
+        super().leaveEvent(event)
 
     def hitButton(self, pos) -> bool:
         return self.rect().contains(pos)
@@ -2250,25 +2365,35 @@ class FluentCheckBox(QCheckBox):
         box_y = (self.height() - box_sz) / 2.0
         box_rect = QRectF(1.0, box_y, box_sz, box_sz)
 
-        if self.isChecked():
-            bg = QColor(p["accent"])
-            bd = bg
-        else:
-            bg = QColor(p["btn_hover"] if self.underMouse() else p["input_bg"])
-            bd = QColor(p["accent"] if self.underMouse() else p["border_strong"])
+        unchecked_bg = _lerp_color(QColor(p["input_bg"]), QColor(p["btn_hover"]), self._hover_t)
+        unchecked_bd = _lerp_color(QColor(p["border_strong"]), QColor(p["accent"]), self._hover_t)
+        accent = QColor(p["accent"])
+
+        bg = _lerp_color(unchecked_bg, accent, self._check_t)
+        bd = _lerp_color(unchecked_bd, accent, self._check_t)
 
         painter.setPen(QPen(bd, 1.2))
         painter.setBrush(bg)
         painter.drawRoundedRect(box_rect, 4.5, 4.5)
 
-        if self.isChecked():
+        if self._check_t > 0.05:
+            check_col = QColor(p["accent_text"])
+            check_col.setAlpha(int(round(255 * self._check_t)))
+            scale = 0.72 + 0.28 * self._check_t
+            cx = box_rect.center().x()
+            cy = box_rect.center().y()
+            painter.save()
+            painter.translate(cx, cy)
+            painter.scale(scale, scale)
+            painter.translate(-cx, -cy)
             draw_fluent_icon(
                 painter,
                 "check",
                 QRectF(box_rect.x() + 2.5, box_rect.y() + 2.5, box_sz - 5.0, box_sz - 5.0),
-                QColor(p["accent_text"]),
+                check_col,
                 stroke_width=2.0,
             )
+            painter.restore()
 
         if self.text():
             painter.setPen(QColor(p["text"] if self.isEnabled() else p["text_muted"]))
