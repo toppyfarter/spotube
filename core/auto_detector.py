@@ -18,15 +18,19 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 SPOTIFY_URL_RE = re.compile(
-    r"https?://(?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/]+/)?(track|album|playlist)/([A-Za-z0-9]+)(?:\?[^\s\"'<>]*)?",
+    r"https?://(?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)(?:\?[^\s\"'<>]*)?",
     re.IGNORECASE,
 )
 SPOTIFY_URI_RE = re.compile(
-    r"spotify:(track|album|playlist):([A-Za-z0-9]{22})",
+    r"spotify:(track|album|playlist|artist):([A-Za-z0-9]{22})",
     re.IGNORECASE,
 )
 YOUTUBE_URL_RE = re.compile(
-    r"https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?[^\s\"'<>]+|playlist\?[^\s\"'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s\"'<>]*)?)",
+    r"https?://(?:(?:www|m|music)\.)?(?:youtube(?:-nocookie)?\.com/(?:watch\?[^\s\"'<>]+|playlist\?[^\s\"'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|embed/[A-Za-z0-9_-]+(?:\?[^\s\"'<>]*)?)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s\"'<>]*)?)",
+    re.IGNORECASE,
+)
+BING_VIDEO_URL_RE = re.compile(
+    r"https?://(?:www\.)?bing\.com/videos/(?:riverview/relatedvideo|search|detail)?[^\s\"'<>]*",
     re.IGNORECASE,
 )
 SOUNDCLOUD_URL_RE = re.compile(
@@ -179,7 +183,7 @@ def extract_media_url(text: str) -> tuple[str, str] | None:
         item_id = sp_uri.group(2)
         return f"https://open.spotify.com/{kind}/{item_id}", "spotify"
 
-    rel_sp = re.search(r"/(playlist|album|track)/([A-Za-z0-9]{22})\b", raw, re.IGNORECASE)
+    rel_sp = re.search(r"/(playlist|album|track|artist)/([A-Za-z0-9]{22})\b", raw, re.IGNORECASE)
     if rel_sp and ("spotify" in raw.lower() or raw.startswith("/")):
         kind = rel_sp.group(1).lower()
         item_id = rel_sp.group(2)
@@ -187,14 +191,105 @@ def extract_media_url(text: str) -> tuple[str, str] | None:
 
     yt_match = YOUTUBE_URL_RE.search(raw)
     if yt_match:
-        url = yt_match.group(0).rstrip(").,;'\"")
+        url = _normalize_youtube_url(yt_match.group(0).rstrip(").,;'\""))
         return url, "youtube"
+
+    bing_match = BING_VIDEO_URL_RE.search(raw)
+    if bing_match:
+        bing_url = bing_match.group(0).rstrip(").,;'\"")
+        yt_from_bing = _extract_youtube_from_text_or_params(bing_url)
+        if yt_from_bing:
+            return yt_from_bing, "youtube"
+        return bing_url, "bing"
 
     sc_match = SOUNDCLOUD_URL_RE.search(raw)
     if sc_match:
         url = sc_match.group(0).rstrip(").,;'\"")
         return url, "soundcloud"
 
+    return None
+
+
+def _normalize_youtube_url(url: str) -> str:
+    """Normalize youtube(-nocookie).com/embed/<id> to a canonical watch URL."""
+    m = re.search(r"youtube(?:-nocookie)?\.com/embed/([A-Za-z0-9_-]{11})", url, re.IGNORECASE)
+    if m:
+        return f"https://www.youtube.com/watch?v={m.group(1)}"
+    return url
+
+
+def _extract_youtube_from_text_or_params(text: str) -> str | None:
+    """Extract an embedded YouTube watch/short/embed URL from raw or URL-encoded text."""
+    if not text:
+        return None
+    decoded = text
+    for _ in range(2):
+        unq = unquote(decoded)
+        if unq == decoded:
+            break
+        decoded = unq
+    decoded = decoded.replace(r"\/", "/").replace("&amp;", "&").replace("\\u002f", "/")
+    m = YOUTUBE_URL_RE.search(decoded)
+    if m:
+        return _normalize_youtube_url(m.group(0).rstrip(").,;'\"\\"))
+    m_id = re.search(r"(?:youtu\.be/|youtube(?:-nocookie)?\.com/(?:watch\?[^\"'<>]*v=|embed/|shorts/))([A-Za-z0-9_-]{11})", decoded, re.IGNORECASE)
+    if m_id:
+        return f"https://www.youtube.com/watch?v={m_id.group(1)}"
+    return None
+
+
+def is_bing_video_url(url: str) -> bool:
+    return bool(BING_VIDEO_URL_RE.search((url or "").strip()))
+
+
+def resolve_bing_video_to_youtube_url(bing_url: str, timeout: float = 8.0) -> str | None:
+    """Inspect a Bing video overlay/detail URL and extract the underlying YouTube watch URL."""
+    raw = (bing_url or "").strip()
+    if not raw:
+        return None
+    direct = _extract_youtube_from_text_or_params(raw)
+    if direct:
+        return direct
+    try:
+        parsed = urlparse(raw)
+        qs = parse_qs(parsed.query)
+        for key in ("ru", "murl", "purl", "vurl", "mediaurl", "q"):
+            for val in qs.get(key, []):
+                hit = _extract_youtube_from_text_or_params(val)
+                if hit:
+                    return hit
+    except Exception:
+        pass
+    try:
+        import requests
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        resp = requests.get(raw, headers=headers, timeout=timeout, allow_redirects=True)
+        if resp.ok:
+            hit = _extract_youtube_from_text_or_params(resp.url)
+            if hit:
+                return hit
+            html_text = resp.text or ""
+            # Prefer explicit Bing video metadata keys before generic page scan
+            for pat in (
+                r'"(?:murl|vurl|purl|mediaurl|contentUrl|embedUrl|ourl)"\s*:\s*"([^"]*youtu[^"]+)"',
+                r'(?:data-src|src|href)="([^"]*youtu[^"]+)"',
+            ):
+                for m in re.finditer(pat, html_text, re.IGNORECASE):
+                    hit = _extract_youtube_from_text_or_params(m.group(1))
+                    if hit:
+                        return hit
+            hit = _extract_youtube_from_text_or_params(html_text)
+            if hit:
+                return hit
+    except Exception:
+        pass
     return None
 
 
@@ -205,10 +300,15 @@ using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Windows.Automation;
 
-public static class SvUiaScanner
+public static class SpotubeUiaScanner
 {
     private static readonly Regex MediaRegex = new Regex(
-        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:track|album|playlist)/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?|spotify:(?:track|album|playlist):[A-Za-z0-9]{22}|(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?[^\s""'<>]+|playlist\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?|(?:www\.|m\.)?soundcloud\.com/(?!discover\b|stream\b|charts\b|upload\b|search\b|settings\b|notifications\b|messages\b|you\b|people\b|pro\b|pages\b|terms-of-use\b|privacy\b)[A-Za-z0-9_-]+/(?:sets/)?[A-Za-z0-9_.-]+(?:\?[^\s""'<>]+)?|on\.soundcloud\.com/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?)",
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:track|album|playlist|artist)/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?|spotify:(?:track|album|playlist|artist):[A-Za-z0-9]{22}|(?:www\.|m\.|music\.)?youtube(?:-nocookie)?\.com/(?:watch\?[^\s""'<>]+|playlist\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|embed/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?|(?:www\.)?bing\.com/videos/[^\s""'<>]+|(?:www\.|m\.)?soundcloud\.com/(?!discover\b|stream\b|charts\b|upload\b|search\b|settings\b|notifications\b|messages\b|you\b|people\b|pro\b|pages\b|terms-of-use\b|privacy\b)[A-Za-z0-9_-]+/(?:sets/)?[A-Za-z0-9_.-]+(?:\?[^\s""'<>]+)?|on\.soundcloud\.com/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?)",
+        RegexOptions.Compiled
+    );
+
+    private static readonly Regex YouTubeOnlyRegex = new Regex(
+        @"(?i)((?:www\.|m\.|music\.)?youtube(?:-nocookie)?\.com/(?:watch\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|embed/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?)",
         RegexOptions.Compiled
     );
 
@@ -228,7 +328,7 @@ public static class SvUiaScanner
     );
 
     private static readonly Regex SpotifyPlOrAlbumRegex = new Regex(
-        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:playlist|album)/[A-Za-z0-9]+|spotify:(?:playlist|album):[A-Za-z0-9]{22}|/(?:playlist|album)/[A-Za-z0-9]{22})",
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:playlist|album|artist)/[A-Za-z0-9]+|spotify:(?:playlist|album|artist):[A-Za-z0-9]{22}|/(?:playlist|album|artist)/[A-Za-z0-9]{22})",
         RegexOptions.Compiled
     );
 
@@ -379,6 +479,15 @@ public static class SvUiaScanner
 
         string chosen = !string.IsNullOrEmpty(addressHit) ? addressHit : docFallback;
         if (!string.IsNullOrEmpty(chosen) &&
+            chosen.IndexOf("bing.com/videos/", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            string ytFromOverlay = FindYouTubeInBingOverlay(root);
+            if (!string.IsNullOrEmpty(ytFromOverlay))
+            {
+                return ytFromOverlay;
+            }
+        }
+        if (!string.IsNullOrEmpty(chosen) &&
             chosen.IndexOf("open.spotify.com/track/", StringComparison.OrdinalIgnoreCase) >= 0 &&
             chosen.IndexOf("context=", StringComparison.OrdinalIgnoreCase) < 0)
         {
@@ -389,6 +498,48 @@ public static class SvUiaScanner
             }
         }
         return chosen;
+    }
+
+    private static string FindYouTubeInBingOverlay(AutomationElement root)
+    {
+        try
+        {
+            Condition cond = new OrCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)
+            );
+            AutomationElementCollection items = root.FindAll(TreeScope.Descendants, cond);
+            int maxCheck = Math.Min(items.Count, 260);
+            for (int i = 0; i < maxCheck; i++)
+            {
+                AutomationElement el = items[i];
+                string val = TryReadValue(el);
+                if (!string.IsNullOrEmpty(val))
+                {
+                    Match m = YouTubeOnlyRegex.Match(val);
+                    if (m.Success) return m.Groups[1].Value;
+                }
+                try
+                {
+                    string nm = el.Current.Name ?? "";
+                    if (!string.IsNullOrEmpty(nm))
+                    {
+                        Match m2 = YouTubeOnlyRegex.Match(nm);
+                        if (m2.Success) return m2.Groups[1].Value;
+                    }
+                    string hp = el.Current.HelpText ?? "";
+                    if (!string.IsNullOrEmpty(hp))
+                    {
+                        Match m3 = YouTubeOnlyRegex.Match(hp);
+                        if (m3.Success) return m3.Groups[1].Value;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return "";
     }
 
     private static string FindWebPlayingFromPlaylist(AutomationElement root)
@@ -647,7 +798,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             foreach ($hStr in $rawList) {
                 if (-not $hStr) { continue }
                 $hv = [int64]$hStr
-                $hit = [SvUiaScanner]::ScanBrowser($hv)
+                $hit = [SpotubeUiaScanner]::ScanBrowser($hv)
                 if ($hit) {
                     $found = $hit
                     break
@@ -658,7 +809,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             foreach ($hStr in $rawList) {
                 if (-not $hStr) { continue }
                 $hv = [int64]$hStr
-                $hit = [SvUiaScanner]::ScanSpotify($hv)
+                $hit = [SpotubeUiaScanner]::ScanSpotify($hv)
                 if ($hit) {
                     $found = $hit
                     break
@@ -705,7 +856,7 @@ class _PersistentUiaScanner:
             return True
         self.close()
         try:
-            script_file = Path(tempfile.gettempdir()) / f"streamvault_uia_{os.getpid()}.ps1"
+            script_file = Path(tempfile.gettempdir()) / f"spotube_uia_{os.getpid()}.ps1"
             script_file.write_text(_PS_HELPER_SCRIPT, encoding="utf-8")
             self._script_path = script_file
             self._stderr_lines.clear()
@@ -1295,6 +1446,15 @@ def detect_from_browser_and_apps() -> DetectedLink | None:
             extracted = extract_media_url(raw_hit)
             if extracted:
                 norm_url, source = extracted
+                origin = "Browser"
+                if source == "bing":
+                    yt_resolved = resolve_bing_video_to_youtube_url(norm_url)
+                    if yt_resolved:
+                        norm_url = yt_resolved
+                        source = "youtube"
+                        origin = "Bing Video Overlay"
+                    else:
+                        return None
                 if source == "youtube":
                     list_id = extract_youtube_list_id(norm_url)
                     dedupe = f"browser:yt_list:{list_id}" if list_id else f"browser:{norm_url}"
@@ -1303,7 +1463,7 @@ def detect_from_browser_and_apps() -> DetectedLink | None:
                 return DetectedLink(
                     url=norm_url,
                     source=source,
-                    origin="Browser",
+                    origin=origin,
                     dedupe_key=dedupe,
                 )
 
