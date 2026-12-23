@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.i18n import LANGUAGES, get_language_display, tr
-from ui.fluent import PALETTES, FluentIconLabel
+from ui.fluent import PALETTES, FluentIconLabel, animate_window_fade_in
 
 
 class _LanguagePopup(QFrame):
@@ -212,6 +212,7 @@ class LanguageSearchPicker(QWidget):
         pos = self._button.mapToGlobal(QPoint(0, self._button.height() + 4))
         self._popup.move(pos)
         self._popup.show()
+        animate_window_fade_in(self._popup, duration_ms=145)
         self._popup.search_input.setFocus()
 
     def _on_picked(self, code: str) -> None:
