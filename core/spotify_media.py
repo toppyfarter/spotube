@@ -1,0 +1,930 @@
+from __future__ import annotations
+
+import ctypes
+import json
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Callable
+
+from core.auto_detector import SPOTIFY_IDLE_TITLES
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+
+# Win32 constants for media control & window parenting
+WM_APPCOMMAND = 0x0319
+APPCOMMAND_MEDIA_NEXTTRACK = 11 << 16
+APPCOMMAND_MEDIA_PREVIOUSTRACK = 12 << 16
+APPCOMMAND_MEDIA_PLAY_PAUSE = 14 << 16
+
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SW_RESTORE = 9
+
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+GWLP_HWNDPARENT = -8
+WS_CHILD = 0x40000000
+WS_POPUP = 0x80000000
+WS_CAPTION = 0x00C00000
+WS_CLIPSIBLINGS = 0x04000000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+HWND_TOP = 0
+HWND_TOPMOST = -1
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+RDW_INVALIDATE = 0x0001
+RDW_UPDATENOW = 0x0100
+RDW_ALLCHILDREN = 0x0080
+
+_ART_CACHE_LOCK = threading.Lock()
+_ART_CACHE: dict[tuple[str, str], tuple[bytes | None, float]] = {}
+_ART_CACHE_MAX = 120
+
+
+@dataclass(frozen=True)
+class SpotifyTrackState:
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    is_playing: bool = False
+    has_session: bool = False
+    position_sec: float = 0.0
+    duration_sec: float = 0.0
+    thumbnail_bytes: bytes | None = None
+    source: str = "none"  # "smtc" | "window" | "none"
+
+
+def _find_spotify_windows() -> list[tuple[int, str]]:
+    """Return list of (hwnd, window_title) for visible Spotify desktop windows."""
+    if sys.platform != "win32":
+        return []
+    results: list[tuple[int, str]] = []
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        pid_buf = wintypes.DWORD()
+        path_buf = ctypes.create_unicode_buffer(1024)
+
+        def callback(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_buf))
+                pid = pid_buf.value
+                if not pid:
+                    return True
+                hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if not hproc:
+                    return True
+                try:
+                    size = wintypes.DWORD(len(path_buf))
+                    if not kernel32.QueryFullProcessImageNameW(hproc, 0, path_buf, ctypes.byref(size)):
+                        return True
+                    exe = Path(path_buf.value).name.lower()
+                finally:
+                    kernel32.CloseHandle(hproc)
+                if exe != "spotify.exe":
+                    return True
+                title_buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, title_buf, length + 1)
+                title = (title_buf.value or "").strip()
+                if title:
+                    results.append((int(hwnd), title))
+            except Exception:
+                pass
+            return True
+
+        cb = enum_proc_type(callback)
+        user32.EnumWindows(cb, 0)
+    except Exception:
+        return []
+    return results
+
+
+def _parse_spotify_window_title(raw_title: str) -> tuple[str, str, bool]:
+    """Parse Spotify desktop window title into (title, artist, is_playing)."""
+    clean = (raw_title or "").strip()
+    if not clean or clean.lower() in SPOTIFY_IDLE_TITLES:
+        return "", "", False
+    if " - " in clean:
+        artist, title = clean.split(" - ", 1)
+        return title.strip(), artist.strip(), True
+    return clean, "Spotify", True
+
+
+def _query_window_state() -> SpotifyTrackState:
+    windows = _find_spotify_windows()
+    if not windows:
+        return SpotifyTrackState(source="none")
+    for _hwnd, raw_title in windows:
+        title, artist, is_playing = _parse_spotify_window_title(raw_title)
+        if title:
+            return SpotifyTrackState(
+                title=title,
+                artist=artist,
+                is_playing=is_playing,
+                has_session=True,
+                source="window",
+            )
+    return SpotifyTrackState(
+        title="Paused",
+        artist="Spotify",
+        is_playing=False,
+        has_session=True,
+        source="window",
+    )
+
+
+def _try_query_winsdk_smtc() -> SpotifyTrackState | None:
+    """Query Windows SMTC via optional winsdk package for richer metadata & art."""
+    try:
+        import asyncio
+        from winsdk.windows.media.control import (
+            GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+            GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+        )
+        from winsdk.windows.storage.streams import DataReader
+    except Exception:
+        return None
+
+    async def _read_thumbnail_bytes(thumb_ref) -> bytes | None:
+        if thumb_ref is None:
+            return None
+        try:
+            stream = await thumb_ref.open_read_async()
+            size = int(stream.size)
+            if size <= 0 or size > 4 * 1024 * 1024:
+                return None
+            reader = DataReader(stream.get_input_stream_at(0))
+            await reader.load_async(size)
+            buf = bytearray(size)
+            reader.read_bytes(buf)
+            reader.detach_stream()
+            return bytes(buf)
+        except Exception:
+            return None
+
+    async def _fetch() -> SpotifyTrackState | None:
+        mgr = await MediaManager.request_async()
+        sessions = list(mgr.get_sessions() or [])
+        target = None
+        for s in sessions:
+            app_id = (s.source_app_user_model_id or "").lower()
+            if "spotify" in app_id:
+                target = s
+                break
+        if target is None:
+            current = mgr.get_current_session()
+            if current is None:
+                return None
+            app_id = (current.source_app_user_model_id or "").lower()
+            if "spotify" not in app_id:
+                return None
+            target = current
+
+        props = await target.try_get_media_properties_async()
+        pb = target.get_playback_info()
+        tl = target.get_timeline_properties()
+        is_playing = pb is not None and pb.playback_status == PlaybackStatus.PLAYING
+        pos = tl.position.total_seconds() if tl and tl.position else 0.0
+        dur = tl.end_time.total_seconds() if tl and tl.end_time else 0.0
+        title = (props.title or "").strip() if props else ""
+        artist = (props.artist or "").strip() if props else ""
+        album = (props.album_title or "").strip() if props else ""
+        thumb_bytes = await _read_thumbnail_bytes(props.thumbnail) if props else None
+        return SpotifyTrackState(
+            title=title or ("Paused" if not is_playing else "Spotify"),
+            artist=artist or "Spotify",
+            album=album,
+            is_playing=is_playing,
+            has_session=True,
+            position_sec=max(0.0, float(pos)),
+            duration_sec=max(0.0, float(dur)),
+            thumbnail_bytes=thumb_bytes,
+            source="smtc",
+        )
+
+    try:
+        return asyncio.run(_fetch())
+    except Exception:
+        return None
+
+
+def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
+    """Fetch album cover thumbnail bytes and duration (seconds) via iTunes Search API (no auth)."""
+    t = (title or "").strip()
+    a = (artist or "").strip()
+    if not t or t.lower() in ("paused", "spotify", "not playing"):
+        return None, 0.0
+    if a.lower() == "spotify":
+        a = ""
+    cache_key = (t.lower(), a.lower())
+    with _ART_CACHE_LOCK:
+        if cache_key in _ART_CACHE:
+            return _ART_CACHE[cache_key]
+
+    art_bytes: bytes | None = None
+    duration_sec: float = 0.0
+    try:
+        import requests
+
+        query = f"{a} {t}".strip() if a else t
+        resp = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": query, "entity": "song", "limit": "1"},
+            timeout=5,
+        )
+        if resp.ok:
+            data = resp.json()
+            results = data.get("results") or []
+            if results:
+                first = results[0]
+                raw_ms = first.get("trackTimeMillis")
+                if raw_ms:
+                    try:
+                        duration_sec = max(0.0, float(raw_ms) / 1000.0)
+                    except (TypeError, ValueError):
+                        duration_sec = 0.0
+                art_url = str(first.get("artworkUrl100") or "").strip()
+                if art_url:
+                    art_url = art_url.replace("100x100bb", "300x300bb")
+                    img_resp = requests.get(art_url, timeout=6)
+                    if img_resp.ok and img_resp.content:
+                        art_bytes = img_resp.content
+    except Exception:
+        art_bytes = None
+
+    result = (art_bytes, duration_sec)
+    with _ART_CACHE_LOCK:
+        if len(_ART_CACHE) >= _ART_CACHE_MAX:
+            oldest_key = next(iter(_ART_CACHE))
+            _ART_CACHE.pop(oldest_key, None)
+        _ART_CACHE[cache_key] = result
+    return result
+
+
+def fetch_album_art_bytes(title: str, artist: str) -> bytes | None:
+    """Backward-compatible wrapper returning album cover thumbnail bytes."""
+    art, _dur = fetch_track_metadata(title, artist)
+    return art
+
+
+def get_spotify_track_state() -> SpotifyTrackState:
+    """Return current Spotify playback state using SMTC if available, else Win32 title."""
+    if sys.platform != "win32":
+        return SpotifyTrackState(source="none")
+    smtc = _try_query_winsdk_smtc()
+    if smtc is not None:
+        return smtc
+    ps_smtc = _query_ps_smtc()
+    if ps_smtc is not None:
+        return ps_smtc
+    return _query_window_state()
+
+
+_PS_SMTC_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+while ($null -ne [Console]::In.ReadLine()) {
+    try {
+        $target = $null
+        $sessions = $mgr.GetSessions()
+        foreach ($s in $sessions) {
+            if ($s.SourceAppUserModelId -and $s.SourceAppUserModelId.ToLower().Contains('spotify')) {
+                $target = $s
+                break
+            }
+        }
+        if ($null -eq $target) {
+            $cur = $mgr.GetCurrentSession()
+            if ($null -ne $cur -and $cur.SourceAppUserModelId -and $cur.SourceAppUserModelId.ToLower().Contains('spotify')) {
+                $target = $cur
+            }
+        }
+        if ($null -eq $target) {
+            [Console]::Out.WriteLine('{"has_session":false}')
+            [Console]::Out.Flush()
+            continue
+        }
+        $pb = $target.GetPlaybackInfo()
+        $tl = $target.GetTimelineProperties()
+        $props = Await ($target.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+        $status = if ($pb) { "$($pb.PlaybackStatus)" } else { "" }
+        $isPlaying = ($status -eq 'Playing')
+        $pos = if ($tl -and $tl.Position) { [double]$tl.Position.TotalSeconds } else { 0.0 }
+        $dur = if ($tl -and $tl.EndTime) { [double]$tl.EndTime.TotalSeconds } else { 0.0 }
+        if ($isPlaying -and $tl -and $tl.LastUpdatedTime) {
+            $elapsed = ([DateTimeOffset]::UtcNow - $tl.LastUpdatedTime.ToUniversalTime()).TotalSeconds
+            if ($elapsed -gt 0 -and $elapsed -lt 36000) {
+                $pos = $pos + $elapsed
+            }
+        }
+        if ($dur -gt 0 -and $pos -gt $dur) { $pos = $dur }
+        if ($pos -lt 0) { $pos = 0.0 }
+        $obj = @{
+            has_session = $true
+            title = if ($props -and $props.Title) { [string]$props.Title } else { "" }
+            artist = if ($props -and $props.Artist) { [string]$props.Artist } else { "" }
+            album = if ($props -and $props.AlbumTitle) { [string]$props.AlbumTitle } else { "" }
+            is_playing = $isPlaying
+            pos = [Math]::Round($pos, 3)
+            dur = [Math]::Round($dur, 3)
+        }
+        [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
+        [Console]::Out.Flush()
+    } catch {
+        [Console]::Out.WriteLine('{"error":true}')
+        [Console]::Out.Flush()
+    }
+}
+"""
+
+
+class _PsSmtcBridge:
+    """Persistent hidden PowerShell WinRT SMTC bridge (zero extra pip dependencies)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._failed_until: float = 0.0
+
+    def _ensure_proc(self) -> subprocess.Popen[str] | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        if time.monotonic() < self._failed_until:
+            return None
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    _PS_SMTC_SCRIPT,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creationflags,
+            )
+            return self._proc
+        except Exception:
+            self._proc = None
+            self._failed_until = time.monotonic() + 15.0
+            return None
+
+    def query(self) -> SpotifyTrackState | None:
+        with self._lock:
+            proc = self._ensure_proc()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return None
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    self._terminate_locked()
+                    self._failed_until = time.monotonic() + 10.0
+                    return None
+                data = json.loads(line.strip())
+                if data.get("error"):
+                    return None
+                if not data.get("has_session"):
+                    return SpotifyTrackState(has_session=False, source="smtc")
+                is_playing = bool(data.get("is_playing"))
+                title = str(data.get("title") or "").strip()
+                artist = str(data.get("artist") or "").strip()
+                album = str(data.get("album") or "").strip()
+                pos = max(0.0, float(data.get("pos") or 0.0))
+                dur = max(0.0, float(data.get("dur") or 0.0))
+                return SpotifyTrackState(
+                    title=title or ("Paused" if not is_playing else "Spotify"),
+                    artist=artist or "Spotify",
+                    album=album,
+                    is_playing=is_playing,
+                    has_session=True,
+                    position_sec=pos,
+                    duration_sec=dur,
+                    source="smtc",
+                )
+            except Exception:
+                self._terminate_locked()
+                self._failed_until = time.monotonic() + 10.0
+                return None
+
+    def _terminate_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._terminate_locked()
+
+
+_PS_SMTC_BRIDGE = _PsSmtcBridge()
+
+
+def _query_ps_smtc() -> SpotifyTrackState | None:
+    if sys.platform != "win32":
+        return None
+    return _PS_SMTC_BRIDGE.query()
+
+
+def shutdown_smtc_bridge() -> None:
+    _PS_SMTC_BRIDGE.close()
+
+
+def _send_media_key(vk: int) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, 0)
+        time.sleep(0.02)
+        user32.keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
+
+
+def send_media_command(action: str) -> bool:
+    """Send a media control command ('play_pause', 'next', 'prev', 'focus_spotify')."""
+    if sys.platform != "win32":
+        return False
+    windows = _find_spotify_windows()
+    hwnd = windows[0][0] if windows else 0
+
+    if action == "focus_spotify":
+        if not hwnd:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            return True
+        except Exception:
+            return False
+
+    app_cmd_map = {
+        "play_pause": APPCOMMAND_MEDIA_PLAY_PAUSE,
+        "next": APPCOMMAND_MEDIA_NEXTTRACK,
+        "prev": APPCOMMAND_MEDIA_PREVIOUSTRACK,
+    }
+    vk_map = {
+        "play_pause": VK_MEDIA_PLAY_PAUSE,
+        "next": VK_MEDIA_NEXT_TRACK,
+        "prev": VK_MEDIA_PREV_TRACK,
+    }
+    app_cmd = app_cmd_map.get(action)
+    vk = vk_map.get(action)
+    if app_cmd is None or vk is None:
+        return False
+
+    if hwnd:
+        try:
+            user32 = ctypes.windll.user32
+            res = user32.SendMessageW(hwnd, WM_APPCOMMAND, hwnd, app_cmd)
+            if res != 0:
+                return True
+        except Exception:
+            pass
+    _send_media_key(vk)
+    return True
+
+
+def get_taskbar_hwnd() -> int:
+    """Return HWND of the primary Windows taskbar (Shell_TrayWnd), or 0."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        return int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
+    except Exception:
+        return 0
+
+
+def get_windows_taskbar_rect() -> tuple[int, int, int, int] | None:
+    """Return physical screen rect (left, top, right, bottom) of the primary Windows taskbar."""
+    if sys.platform != "win32":
+        return None
+    try:
+        hwnd = get_taskbar_hwnd()
+        if not hwnd:
+            return None
+        user32 = ctypes.windll.user32
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        return None
+
+
+def get_tray_notify_width() -> int:
+    """Return physical pixel width of the system tray notification area (TrayNotifyWnd)."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        tb_hwnd = get_taskbar_hwnd()
+        if not tb_hwnd:
+            return 0
+        user32 = ctypes.windll.user32
+        user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowExW.restype = wintypes.HWND
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        tray_hwnd = user32.FindWindowExW(tb_hwnd, None, "TrayNotifyWnd", None)
+        if not tray_hwnd:
+            return 0
+        rect = wintypes.RECT()
+        if user32.GetWindowRect(tray_hwnd, ctypes.byref(rect)) and rect.right > rect.left:
+            return int(rect.right - rect.left)
+    except Exception:
+        pass
+    return 0
+
+
+def _configure_user32_win32_apis():
+    """Configure explicit 64-bit-safe argtypes/restype for Win32 windowing functions."""
+    user32 = ctypes.windll.user32
+    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    long_ptr_t = ctypes.c_ssize_t if is_64 else ctypes.c_long
+
+    get_long = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+    set_long = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+    get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_long.restype = long_ptr_t
+    set_long.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr_t]
+    set_long.restype = long_ptr_t
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.IsZoomed.restype = wintypes.BOOL
+
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+
+    user32.RedrawWindow.argtypes = [
+        wintypes.HWND,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.UINT,
+    ]
+    user32.RedrawWindow.restype = wintypes.BOOL
+    return user32, get_long, set_long
+
+
+def attach_window_to_taskbar(hwnd: int) -> int:
+    """Bind widget window cleanly to the Windows 11 taskbar without fragile SetParent.
+
+    Uses GWLP_HWNDPARENT (owner = Shell_TrayWnd) + WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    + HWND_TOPMOST so the widget stays rock-solid above Shell_TrayWnd's XAML
+    DesktopWindowContentBridge across window switches, Alt+Tab, and focus changes.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return 0
+    tb_hwnd = get_taskbar_hwnd()
+    if not tb_hwnd:
+        return 0
+    try:
+        user32, get_long, set_long = _configure_user32_win32_apis()
+        ex_style = int(get_long(hwnd, GWL_EXSTYLE))
+        new_ex = ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        if new_ex != ex_style:
+            set_long(hwnd, GWL_EXSTYLE, new_ex)
+
+        # Set Shell_TrayWnd as owner (NOT parent) so Z-order tracks the taskbar band cleanly
+        set_long(hwnd, GWLP_HWNDPARENT, tb_hwnd)
+
+        user32.SetWindowPos(
+            hwnd,
+            wintypes.HWND(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+        return tb_hwnd
+    except Exception:
+        return 0
+
+
+def detach_window_from_taskbar(hwnd: int) -> None:
+    """Clear taskbar ownership on a top-level widget window."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        _user32, _get_long, set_long = _configure_user32_win32_apis()
+        set_long(hwnd, GWLP_HWNDPARENT, 0)
+    except Exception:
+        pass
+
+
+def is_attached_to_taskbar(hwnd: int, tb_hwnd: int) -> bool:
+    """Return True if hwnd is currently owned by tb_hwnd."""
+    if sys.platform != "win32" or not hwnd or not tb_hwnd:
+        return False
+    try:
+        _user32, get_long, _set_long = _configure_user32_win32_apis()
+        return int(get_long(hwnd, GWLP_HWNDPARENT)) == tb_hwnd
+    except Exception:
+        return False
+
+
+def is_foreground_fullscreen() -> bool:
+    """Return True only when another app is in true borderless/exclusive fullscreen."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32, get_long, _set_long = _configure_user32_win32_apis()
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        tb_hwnd = get_taskbar_hwnd()
+        if fg == tb_hwnd:
+            return False
+        cls_buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(fg, cls_buf, 64)
+        cls_name = cls_buf.value
+        if cls_name in (
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "Progman",
+            "WorkerW",
+            "Windows.UI.Core.CoreWindow",
+            "TaskSwitcherWnd",
+            "MultitaskingViewFrame",
+        ):
+            return False
+        # Normal maximized desktop windows have WS_CAPTION + IsZoomed; never hide for those.
+        style = int(get_long(fg, GWL_STYLE))
+        if user32.IsZoomed(fg) and (style & WS_CAPTION) == WS_CAPTION:
+            return False
+        fg_rect = wintypes.RECT()
+        if not user32.GetWindowRect(fg, ctypes.byref(fg_rect)):
+            return False
+        scr_w = int(user32.GetSystemMetrics(0))
+        scr_h = int(user32.GetSystemMetrics(1))
+        # Must cover the full screen edge-to-edge (and actually cover the taskbar area)
+        covers_screen = (
+            fg_rect.left <= 0
+            and fg_rect.top <= 0
+            and fg_rect.right >= scr_w
+            and fg_rect.bottom >= scr_h
+        )
+        if not covers_screen:
+            return False
+        # Extra guard: ignore maximized windows whose border bleed extends past screen bounds
+        if (style & WS_CAPTION) == WS_CAPTION and fg_rect.bottom <= scr_h:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def keep_taskbar_overlay_on_top(hwnd: int, x: int, y: int, w: int, h: int) -> None:
+    """Move/resize the owned taskbar overlay in physical pixels and keep it above the taskbar."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32, _get_long, _set_long = _configure_user32_win32_apis()
+        user32.SetWindowPos(
+            hwnd,
+            wintypes.HWND(HWND_TOPMOST),
+            int(x),
+            int(y),
+            int(w),
+            int(h),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    except Exception:
+        pass
+
+
+def set_window_pos_px(hwnd: int, x: int, y: int, w: int, h: int, topmost: bool = False) -> None:
+    """Move/resize a window in physical pixels without stealing focus."""
+    if sys.platform != "win32" or not hwnd:
+        return
+    try:
+        user32, _get_long, _set_long = _configure_user32_win32_apis()
+        z_order = wintypes.HWND(HWND_TOPMOST if topmost else 0)
+        flags = SWP_NOACTIVATE | SWP_SHOWWINDOW
+        if not topmost:
+            flags |= SWP_NOZORDER
+        user32.SetWindowPos(hwnd, z_order, int(x), int(y), int(w), int(h), flags)
+    except Exception:
+        pass
+
+
+class SpotifyMediaMonitor:
+    """Background polling monitor that emits track state updates and fetches album art."""
+
+    def __init__(
+        self,
+        callback: Callable[[SpotifyTrackState], None],
+        interval_sec: float = 1.0,
+    ) -> None:
+        self._callback = callback
+        self._interval = max(0.4, float(interval_sec))
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_state: SpotifyTrackState | None = None
+        self._last_track_key: tuple[str, str] = ("", "")
+        self._art_thread: threading.Thread | None = None
+        self._cached_art: bytes | None = None
+        self._cached_duration: float = 0.0
+        self._est_position: float = 0.0
+        self._last_tick_mono: float = time.monotonic()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._last_tick_mono = time.monotonic()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="SpotifyMediaMonitor",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+        shutdown_smtc_bridge()
+
+    def _spawn_meta_fetch(self, base_state: SpotifyTrackState) -> None:
+        key = (base_state.title.lower(), base_state.artist.lower())
+
+        def _worker() -> None:
+            art, dur = fetch_track_metadata(base_state.title, base_state.artist)
+            if self._stop_event.is_set() or key != self._last_track_key:
+                return
+            if art is not None:
+                self._cached_art = art
+            if dur > 0.0 and base_state.duration_sec <= 0.1:
+                self._cached_duration = dur
+            effective_dur = base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration
+            updated = replace(
+                base_state,
+                thumbnail_bytes=self._cached_art or base_state.thumbnail_bytes,
+                duration_sec=effective_dur,
+                position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
+            )
+            self._last_state = updated
+            self._callback(updated)
+
+        t = threading.Thread(target=_worker, name="SpotifyMetaFetcher", daemon=True)
+        self._art_thread = t
+        t.start()
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                now = time.monotonic()
+                dt = max(0.0, min(5.0, now - self._last_tick_mono))
+                self._last_tick_mono = now
+
+                state = get_spotify_track_state()
+                key = (state.title.lower(), state.artist.lower())
+
+                if key != self._last_track_key:
+                    self._last_track_key = key
+                    self._cached_art = state.thumbnail_bytes
+                    self._cached_duration = state.duration_sec
+                    self._est_position = 0.0
+                    if state.has_session and (state.thumbnail_bytes is None or state.duration_sec <= 0.1):
+                        self._spawn_meta_fetch(state)
+
+                if state.has_session and state.source != "smtc":
+                    if state.is_playing:
+                        self._est_position += dt
+                        if self._cached_duration > 0.1:
+                            self._est_position = min(self._cached_duration, self._est_position)
+                    state = replace(
+                        state,
+                        thumbnail_bytes=self._cached_art,
+                        duration_sec=self._cached_duration,
+                        position_sec=self._est_position,
+                    )
+                elif state.has_session and state.thumbnail_bytes is None and self._cached_art is not None:
+                    state = replace(state, thumbnail_bytes=self._cached_art)
+
+                if state != self._last_state:
+                    self._last_state = state
+                    self._callback(state)
+            except Exception:
+                pass
+            self._stop_event.wait(self._interval)
