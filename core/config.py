@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "Spotube"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 APP_PUBLISHER = "Spotube"
 
 
