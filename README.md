@@ -1,2 +1,2 @@
-# StreamVault
+# Spotube
 A Windows 11 Spotify & YouTube downloader built with PySide6
