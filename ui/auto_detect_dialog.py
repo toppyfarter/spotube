@@ -23,6 +23,7 @@ from ui.fluent import (
     FluentButton,
     FluentCard,
     FluentCheckBox,
+    animate_window_fade_in,
 )
 
 
@@ -68,7 +69,7 @@ class AutoDetectDialog(QDialog):
             if preview.source == "spotify"
             else ("SoundCloud" if preview.source == "soundcloud" else "YouTube")
         )
-        self.setWindowTitle(f"StreamVault · {src_name}")
+        self.setWindowTitle(f"Spotube · {src_name}")
         self.setWindowFlags(
             Qt.Window
             | Qt.WindowStaysOnTopHint
@@ -153,6 +154,8 @@ class AutoDetectDialog(QDialog):
 
         meta_parts = [src_name]
         if preview.is_playlist:
+            if getattr(preview, "collection_kind", "") == "artist":
+                meta_parts.append(tr(lang, "ad_type_artist"))
             meta_parts.append(tr(lang, "items_count", n=preview.item_count))
         else:
             meta_parts.append(
@@ -324,6 +327,7 @@ class AutoDetectDialog(QDialog):
             self._positioned = True
             self._move_to_corner()
             QTimer.singleShot(0, self._move_to_corner)
+            animate_window_fade_in(self, duration_ms=170)
 
     def _set_all(self, checked: bool) -> None:
         for _, cb, _, _ in self._checks:

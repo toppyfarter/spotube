@@ -7,9 +7,9 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-APP_NAME = "StreamVault"
-APP_VERSION = "1.4.0"
-APP_PUBLISHER = "StreamVault"
+APP_NAME = "Spotube"
+APP_VERSION = "1.5.0"
+APP_PUBLISHER = "Spotube"
 
 
 def get_app_dir() -> Path:
@@ -55,6 +55,7 @@ class AppConfig:
     download_dir: str = ""
     download_settings_tier: str = "default"
     auto_detect_enabled: bool = True
+    run_at_startup: bool = False
     spotify_taskbar_widget: bool = False
     spotify_widget_position: str = "left"
     spotify_widget_offset_x: int = 12
@@ -137,6 +138,7 @@ class AppConfig:
             download_dir=self.download_dir,
             download_settings_tier="default",
             auto_detect_enabled=self.auto_detect_enabled,
+            run_at_startup=self.run_at_startup,
             spotify_taskbar_widget=self.spotify_taskbar_widget,
             spotify_widget_position=self.spotify_widget_position,
             spotify_widget_offset_x=self.spotify_widget_offset_x,

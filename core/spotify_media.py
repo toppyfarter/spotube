@@ -6,9 +6,11 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+import re
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 from core.auto_detector import SPOTIFY_IDLE_TITLES
 
@@ -68,6 +70,88 @@ class SpotifyTrackState:
     duration_sec: float = 0.0
     thumbnail_bytes: bytes | None = None
     source: str = "none"  # "smtc" | "window" | "none"
+    artists: tuple[str, ...] = ()
+    artist_urls: tuple[tuple[str, str], ...] = ()  # immutable pairs (name, spotify_url)
+    track_url: str = ""
+
+    def artist_url_map(self) -> dict[str, str]:
+        return {k: v for k, v in self.artist_urls}
+
+    def full_artists(self) -> tuple[str, ...]:
+        if self.artists:
+            return self.artists
+        return split_artist_credits(self.artist)
+
+
+def split_artist_credits(raw: str) -> tuple[str, ...]:
+    """Split a raw artist credit string into individual unique artist names."""
+    clean = (raw or "").strip()
+    if not clean or clean.lower() == "spotify":
+        return ()
+    parts = [
+        p.strip()
+        for p in re.split(r"\s*,\s*|\s+&\s+|\s+(?:feat\.?|ft\.?|with)\s+", clean, flags=re.IGNORECASE)
+    ]
+    out: list[str] = []
+    for p in parts:
+        if p and p not in out:
+            out.append(p)
+    return tuple(out)
+
+
+def open_spotify_artist(
+    artist_name: str, artist_url: str = "", track_title: str = ""
+) -> bool:
+    """Open a specific artist's profile page inside the Spotify desktop app (with web fallback)."""
+    target_uri = ""
+    fallback_url = ""
+    raw_url = (artist_url or "").strip()
+    m = re.search(r"(?:spotify:artist:|/artist/)([A-Za-z0-9]{22})", raw_url)
+    if not m and artist_name and artist_name.strip().lower() not in ("spotify", ""):
+        try:
+            from core.spotify_resolver import resolve_artist_profile_url
+
+            resolved_url = resolve_artist_profile_url(
+                artist_name.strip(), track_hint=(track_title or "").strip()
+            )
+            if resolved_url:
+                m = re.search(
+                    r"(?:spotify:artist:|/artist/)([A-Za-z0-9]{22})", resolved_url
+                )
+        except Exception:
+            pass
+
+    if m:
+        aid = m.group(1)
+        target_uri = f"spotify:artist:{aid}"
+        fallback_url = f"https://open.spotify.com/artist/{aid}"
+    elif artist_name and artist_name.strip().lower() not in ("spotify", ""):
+        encoded = quote(artist_name.strip())
+        target_uri = f"spotify:search:{encoded}"
+        fallback_url = f"https://open.spotify.com/search/{encoded}"
+    else:
+        target_uri = "spotify:"
+        fallback_url = "https://open.spotify.com/"
+
+    if sys.platform == "win32":
+        import os
+
+        try:
+            os.startfile(target_uri)  # type: ignore[attr-defined]
+            return True
+        except OSError:
+            try:
+                os.startfile(fallback_url)  # type: ignore[attr-defined]
+                return True
+            except OSError:
+                return False
+    else:
+        import webbrowser
+
+        try:
+            return bool(webbrowser.open(fallback_url))
+        except Exception:
+            return False
 
 
 def _find_spotify_windows() -> list[tuple[int, str]]:
@@ -843,6 +927,9 @@ class SpotifyMediaMonitor:
         self._art_thread: threading.Thread | None = None
         self._cached_art: bytes | None = None
         self._cached_duration: float = 0.0
+        self._cached_artists: tuple[str, ...] = ()
+        self._cached_artist_urls: tuple[tuple[str, str], ...] = ()
+        self._cached_track_url: str = ""
         self._est_position: float = 0.0
         self._last_tick_mono: float = time.monotonic()
 
@@ -870,15 +957,44 @@ class SpotifyMediaMonitor:
 
         def _worker() -> None:
             art, dur = fetch_track_metadata(base_state.title, base_state.artist)
+            full_artists: tuple[str, ...] = ()
+            artist_url_pairs: tuple[tuple[str, str], ...] = ()
+            track_url = ""
+            try:
+                from core.spotify_resolver import resolve_artist_credits
+
+                fa, umap, turl = resolve_artist_credits(base_state.title, base_state.artist)
+                if fa:
+                    full_artists = tuple(fa)
+                if umap:
+                    artist_url_pairs = tuple(sorted(umap.items()))
+                if turl:
+                    track_url = turl
+            except Exception:
+                pass
+
             if self._stop_event.is_set() or key != self._last_track_key:
                 return
             if art is not None:
                 self._cached_art = art
             if dur > 0.0 and base_state.duration_sec <= 0.1:
                 self._cached_duration = dur
+            if full_artists:
+                self._cached_artists = full_artists
+            if artist_url_pairs:
+                self._cached_artist_urls = artist_url_pairs
+            if track_url:
+                self._cached_track_url = track_url
+
             effective_dur = base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration
+            effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
+            display_artist = ", ".join(effective_artists) if effective_artists else base_state.artist
             updated = replace(
                 base_state,
+                artist=display_artist,
+                artists=effective_artists,
+                artist_urls=self._cached_artist_urls,
+                track_url=self._cached_track_url,
                 thumbnail_bytes=self._cached_art or base_state.thumbnail_bytes,
                 duration_sec=effective_dur,
                 position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
@@ -904,10 +1020,16 @@ class SpotifyMediaMonitor:
                     self._last_track_key = key
                     self._cached_art = state.thumbnail_bytes
                     self._cached_duration = state.duration_sec
+                    self._cached_artists = split_artist_credits(state.artist)
+                    self._cached_artist_urls = ()
+                    self._cached_track_url = ""
                     self._est_position = 0.0
-                    if state.has_session and (state.thumbnail_bytes is None or state.duration_sec <= 0.1):
+                    if state.has_session:
+                        # Always fetch full artist credits + artist Spotify IDs (plus missing art/duration)
                         self._spawn_meta_fetch(state)
 
+                effective_artists = self._cached_artists or split_artist_credits(state.artist)
+                display_artist = ", ".join(effective_artists) if effective_artists else state.artist
                 if state.has_session and state.source != "smtc":
                     if state.is_playing:
                         self._est_position += dt
@@ -915,12 +1037,23 @@ class SpotifyMediaMonitor:
                             self._est_position = min(self._cached_duration, self._est_position)
                     state = replace(
                         state,
+                        artist=display_artist,
+                        artists=effective_artists,
+                        artist_urls=self._cached_artist_urls,
+                        track_url=self._cached_track_url,
                         thumbnail_bytes=self._cached_art,
                         duration_sec=self._cached_duration,
                         position_sec=self._est_position,
                     )
-                elif state.has_session and state.thumbnail_bytes is None and self._cached_art is not None:
-                    state = replace(state, thumbnail_bytes=self._cached_art)
+                elif state.has_session:
+                    state = replace(
+                        state,
+                        artist=display_artist,
+                        artists=effective_artists,
+                        artist_urls=self._cached_artist_urls,
+                        track_url=self._cached_track_url,
+                        thumbnail_bytes=state.thumbnail_bytes or self._cached_art,
+                    )
 
                 if state != self._last_state:
                     self._last_state = state

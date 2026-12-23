@@ -115,7 +115,7 @@ def _fallback_os_language(supported_codes: set[str]) -> str:
 
 
 def _http_get_json(url: str, timeout: float) -> dict:
-    headers = {"User-Agent": "StreamVault/1.2"}
+    headers = {"User-Agent": "Spotube/1.4"}
     if requests is not None:
         resp = requests.get(url, headers=headers, timeout=timeout)
         resp.raise_for_status()
@@ -126,7 +126,6 @@ def _http_get_json(url: str, timeout: float) -> dict:
 
 
 def detect_ip_language(supported_codes: set[str], timeout: float = 3.0) -> tuple[str, str, str]:
-    """Silently localize the user's public IP and return (lang_code, country_code, country_name)."""
     try:
         data = _http_get_json("https://ipwho.is/", timeout)
         if data.get("success") is not False and data.get("country_code"):

@@ -63,7 +63,7 @@ def _download_file(url: str, dest: Path) -> None:
     except ImportError:
         pass
 
-    req = urllib.request.Request(url, headers={"User-Agent": "StreamVault-Builder/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Spotube-Builder/1.0"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
         shutil.copyfileobj(resp, f)
 
@@ -149,7 +149,7 @@ def build() -> None:
         "--onefile",
         f"--paths={ROOT}",
         "--name",
-        "StreamVault",
+        "Spotube",
         f"--distpath={ROOT / 'dist'}",
         f"--workpath={ROOT / 'build_app'}",
         f"--specpath={ROOT / 'build_app'}",
@@ -200,7 +200,7 @@ def build() -> None:
         str(ROOT / "app.py"),
     ]
     subprocess.run(cmd, check=True)
-    print("Built all-in-one StreamVault.exe ->", ROOT / "dist" / "StreamVault.exe")
+    print("Built all-in-one Spotube.exe ->", ROOT / "dist" / "Spotube.exe")
 
 
 if __name__ == "__main__":

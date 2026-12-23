@@ -23,7 +23,9 @@ from mutagen.oggopus import OggOpus
 from PIL import Image
 import yt_dlp
 
+from core.auto_detector import is_bing_video_url, resolve_bing_video_to_youtube_url
 from core.config import AppConfig, find_binary
+from core.download_log import record_artist_catalog_log, record_download
 from core.spotify_resolver import SpotifyTrack, is_spotify_url, resolve_spotify_url
 
 ProgressCallback = Callable[[float, str, str, str], None]
@@ -70,6 +72,8 @@ class MediaPreview:
     spotify_tracks: list[SpotifyTrack] | None = None
     entries: list[PlaylistEntry] | None = None
     canonical_url: str = ""
+    collection_kind: str = ""  # "track" | "album" | "playlist" | "artist" | "show" | "episode" | "video"
+    catalog_log_path: str = ""
 
 
 class DownloadCancelled(Exception):
@@ -170,9 +174,15 @@ def inspect_url(url: str) -> MediaPreview:
     if not clean_url:
         raise ValueError("Please enter a valid YouTube, Spotify, or SoundCloud URL.")
 
+    if is_bing_video_url(clean_url):
+        yt_resolved = resolve_bing_video_to_youtube_url(clean_url)
+        if not yt_resolved:
+            raise ValueError("Could not find a YouTube video link inside this Bing video overlay.")
+        clean_url = yt_resolved
+
     if is_spotify_url(clean_url):
         col = resolve_spotify_url(clean_url)
-        is_pl = col.kind in ("album", "playlist")
+        is_pl = col.kind in ("album", "playlist", "artist", "show")
         entries: list[PlaylistEntry] | None = None
         if is_pl:
             entries = [
@@ -195,6 +205,8 @@ def inspect_url(url: str) -> MediaPreview:
             spotify_tracks=col.tracks,
             entries=entries,
             canonical_url=clean_url,
+            collection_kind=col.kind,
+            catalog_log_path=col.catalog_log_path,
         )
 
     ydl_opts = {
@@ -256,8 +268,34 @@ def inspect_url(url: str) -> MediaPreview:
     sc_source = is_soundcloud_url(clean_url)
     default_uploader = "SoundCloud" if sc_source else "YouTube"
     uploader = info.get("uploader") or info.get("channel") or default_uploader
+    is_yt_artist = bool(re.search(r"youtube\.com/(?:@|channel/|c/|user/)", clean_url, re.IGNORECASE))
+    col_kind = "artist" if (is_pl and is_yt_artist) else ("playlist" if is_pl else "video")
+    catalog_log_path = ""
+    if is_pl and is_yt_artist and playlist_entries:
+        lp = record_artist_catalog_log(
+            artist_name=uploader,
+            artist_url=effective_url,
+            tracks=[
+                {
+                    "title": e.title,
+                    "artists": e.subtitle or uploader,
+                    "album": "",
+                    "duration_sec": e.duration_sec,
+                    "url": e.url,
+                }
+                for e in playlist_entries
+            ],
+            source="youtube",
+        )
+        if lp:
+            catalog_log_path = str(lp)
+
     if is_pl:
-        subtitle = f"Playlist · {len(raw_entries)} items · {uploader}"
+        subtitle = (
+            f"Artist · {len(raw_entries)} songs · {uploader}"
+            if col_kind == "artist"
+            else f"Playlist · {len(raw_entries)} items · {uploader}"
+        )
     else:
         subtitle = uploader
 
@@ -271,6 +309,8 @@ def inspect_url(url: str) -> MediaPreview:
         item_count=max(1, len(raw_entries)) if is_pl else 1,
         entries=playlist_entries,
         canonical_url=effective_url,
+        collection_kind=col_kind,
+        catalog_log_path=catalog_log_path,
     )
 
 
@@ -914,6 +954,19 @@ def _download_youtube(
             else:
                 _cleanup_sidecar_thumbnails(path)
 
+    src_label = "soundcloud" if is_soundcloud_url(url) else "youtube"
+    fmt_label = cfg.video_format if cfg.mode == "video" else cfg.audio_format
+    col_label = str((info or {}).get("title") or "") if (info or {}).get("_type") == "playlist" else ""
+    for path in unique_results:
+        record_download(
+            title=path.stem,
+            file_path=str(path),
+            url=url,
+            source=src_label,
+            fmt=fmt_label,
+            collection=col_label,
+        )
+
     on_progress(100.0, "Completed", "", "")
     return unique_results
 
@@ -1107,10 +1160,12 @@ def _download_spotify(
 
     target_dir = (
         out_dir / _sanitize_filename(col.title)
-        if col.kind in ("album", "playlist") and len(col.tracks) > 1
+        if col.kind in ("album", "playlist", "artist", "show") and len(col.tracks) > 1
         else out_dir
     )
     target_dir.mkdir(parents=True, exist_ok=True)
+    if col.catalog_log_path:
+        on_log("INFO", "SPOTIFY", f"Saved full {col.kind} catalog log -> {col.catalog_log_path}")
 
     quality = "0" if cfg.audio_quality == "Best" else cfg.audio_quality
     supports_thumb = cfg.embed_thumbnail and cfg.audio_format in ("mp3", "m4a", "flac", "opus")
@@ -1139,6 +1194,94 @@ def _download_spotify(
                     _format_bytes_speed(d.get("speed")),
                     _format_eta(d.get("eta")),
                 )
+
+        # Direct podcast RSS audio download (for Spotify episodes & shows)
+        if track.audio_url:
+            import requests as _req
+            import subprocess as _sp
+
+            out_ext = cfg.audio_format or "mp3"
+            parsed_ext = Path(urlparse(track.audio_url).path).suffix.lstrip(".").lower()
+            if parsed_ext not in ("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"):
+                parsed_ext = "mp3"
+            raw_path = target_dir / f"{safe_name}.__podtmp__.{parsed_ext}"
+            expected = target_dir / f"{safe_name}.{out_ext}"
+            on_progress(base_pct, f"[{pos}/{total_tracks}] Downloading podcast: {track.display_name}", "", "")
+            on_log("INFO", "SPOTIFY", f"Downloading podcast [{pos}/{total_tracks}]: {track.display_name}")
+            try:
+                with _req.get(
+                    track.audio_url,
+                    stream=True,
+                    timeout=30,
+                    headers={"User-Agent": "Spotube/1.5"},
+                ) as resp:
+                    resp.raise_for_status()
+                    total_bytes = int(resp.headers.get("Content-Length") or 0)
+                    done_bytes = 0
+                    t_start = time.monotonic()
+                    with open(raw_path, "wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=1024 * 64):
+                            if cancel_event.is_set():
+                                raise DownloadCancelled("Cancelled by user.")
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            done_bytes += len(chunk)
+                            elapsed = max(0.001, time.monotonic() - t_start)
+                            spd = done_bytes / elapsed
+                            frac = (done_bytes / total_bytes) if total_bytes > 0 else 0.0
+                            eta = int((total_bytes - done_bytes) / spd) if (total_bytes > 0 and spd > 0) else None
+                            on_progress(
+                                base_pct + frac * span * 0.9,
+                                f"[{pos}/{total_tracks}] {track.display_name}",
+                                _format_bytes_speed(spd),
+                                _format_eta(eta),
+                            )
+
+                if parsed_ext == out_ext:
+                    if expected.exists():
+                        expected.unlink(missing_ok=True)
+                    raw_path.replace(expected)
+                else:
+                    ffmpeg_bin = find_binary("ffmpeg")
+                    if not ffmpeg_bin:
+                        if expected.exists():
+                            expected.unlink(missing_ok=True)
+                        raw_path.replace(target_dir / f"{safe_name}.{parsed_ext}")
+                        expected = target_dir / f"{safe_name}.{parsed_ext}"
+                    else:
+                        conv_cmd = [ffmpeg_bin, "-y", "-i", str(raw_path), "-vn", str(expected)]
+                        flags = getattr(_sp, "CREATE_NO_WINDOW", 0)
+                        _sp.run(conv_cmd, check=True, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, creationflags=flags)
+                        raw_path.unlink(missing_ok=True)
+
+                if expected.exists():
+                    if supports_thumb:
+                        _ensure_windows_thumbnail_embedded(
+                            expected,
+                            None,
+                            track.cover_url or col.cover_url,
+                            on_log,
+                        )
+                    else:
+                        _cleanup_sidecar_thumbnails(expected)
+                    saved_files.append(expected)
+                    record_download(
+                        title=track.title,
+                        artist=track.artist,
+                        file_path=str(expected),
+                        url=track.track_url or url,
+                        source="spotify",
+                        fmt=expected.suffix.lstrip(".").lower() or out_ext,
+                        collection=col.title if col.kind in ("album", "playlist", "artist", "show") else "",
+                    )
+                continue
+            except DownloadCancelled:
+                raw_path.unlink(missing_ok=True)
+                raise
+            except Exception as pod_exc:
+                raw_path.unlink(missing_ok=True)
+                on_log("WARN", "SPOTIFY", f"Direct podcast download failed ({pod_exc}); falling back to search.")
 
         used_default_search = False
         if style == "strict":
@@ -1234,6 +1377,15 @@ def _download_spotify(
             else:
                 _cleanup_sidecar_thumbnails(expected)
             saved_files.append(expected)
+            record_download(
+                title=track.title,
+                artist=track.artist,
+                file_path=str(expected),
+                url=track.track_url or url,
+                source="spotify",
+                fmt=out_ext,
+                collection=col.title if col.kind in ("album", "playlist", "artist", "show") else "",
+            )
 
     summary = f"Completed {len(saved_files)}/{total_tracks} track(s)"
     if skipped:
