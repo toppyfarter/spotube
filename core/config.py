@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "StreamVault"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_PUBLISHER = "StreamVault"
 
 
@@ -55,6 +55,18 @@ class AppConfig:
     download_dir: str = ""
     download_settings_tier: str = "default"
     auto_detect_enabled: bool = True
+    spotify_taskbar_widget: bool = False
+    spotify_widget_position: str = "left"
+    spotify_widget_offset_x: int = 12
+    spotify_widget_width: int = 320
+    spotify_widget_font_size: int = 10
+    spotify_widget_opacity: int = 94
+    spotify_widget_show_thumb: bool = True
+    spotify_widget_show_controls: bool = True
+    spotify_widget_show_artist: bool = True
+    spotify_widget_show_progress: bool = True
+    spotify_widget_auto_hide: bool = False
+    spotify_prefer_video: bool = False
     mode: str = "video"
     video_format: str = "mp4"
     audio_format: str = "mp3"
@@ -75,10 +87,30 @@ class AppConfig:
     window_maximized: bool = False
 
     def __post_init__(self) -> None:
+        if self.theme not in ("dark", "light", "midnight", "amoled", "spotify", "nord", "sunset"):
+            self.theme = "dark"
         if not self.download_dir:
             self.download_dir = str(get_default_download_dir())
         if self.download_settings_tier not in ("default", "advanced"):
             self.download_settings_tier = "default"
+        if self.spotify_widget_position not in ("left", "right"):
+            self.spotify_widget_position = "left"
+        try:
+            self.spotify_widget_offset_x = max(0, min(600, int(self.spotify_widget_offset_x)))
+        except (TypeError, ValueError):
+            self.spotify_widget_offset_x = 12
+        try:
+            self.spotify_widget_width = max(220, min(520, int(self.spotify_widget_width)))
+        except (TypeError, ValueError):
+            self.spotify_widget_width = 320
+        try:
+            self.spotify_widget_font_size = max(8, min(14, int(self.spotify_widget_font_size)))
+        except (TypeError, ValueError):
+            self.spotify_widget_font_size = 10
+        try:
+            self.spotify_widget_opacity = max(40, min(100, int(self.spotify_widget_opacity)))
+        except (TypeError, ValueError):
+            self.spotify_widget_opacity = 94
         if self.search_style not in ("simple", "strict"):
             self.search_style = "strict" if self.strict_spotify_match else "simple"
         self.strict_spotify_match = self.search_style == "strict"
@@ -105,6 +137,18 @@ class AppConfig:
             download_dir=self.download_dir,
             download_settings_tier="default",
             auto_detect_enabled=self.auto_detect_enabled,
+            spotify_taskbar_widget=self.spotify_taskbar_widget,
+            spotify_widget_position=self.spotify_widget_position,
+            spotify_widget_offset_x=self.spotify_widget_offset_x,
+            spotify_widget_width=self.spotify_widget_width,
+            spotify_widget_font_size=self.spotify_widget_font_size,
+            spotify_widget_opacity=self.spotify_widget_opacity,
+            spotify_widget_show_thumb=self.spotify_widget_show_thumb,
+            spotify_widget_show_controls=self.spotify_widget_show_controls,
+            spotify_widget_show_artist=self.spotify_widget_show_artist,
+            spotify_widget_show_progress=self.spotify_widget_show_progress,
+            spotify_widget_auto_hide=self.spotify_widget_auto_hide,
+            spotify_prefer_video=self.spotify_prefer_video,
             mode="audio" if is_spotify else "video",
             video_format="mp4",
             audio_format="mp3",
