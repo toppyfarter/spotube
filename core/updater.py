@@ -19,10 +19,10 @@ LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/lates
 RELEASES_LIST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=1"
 API_HEADERS = {
     "Accept": "application/vnd.github+json",
-    "User-Agent": f"StreamVault/{APP_VERSION}",
+    "User-Agent": f"Spotube/{APP_VERSION}",
 }
 DOWNLOAD_HEADERS = {
-    "User-Agent": f"StreamVault/{APP_VERSION}",
+    "User-Agent": f"Spotube/{APP_VERSION}",
     "Accept": "*/*",
 }
 
@@ -56,7 +56,7 @@ def _pick_release_asset(assets: list[dict]) -> dict | None:
     exes = [a for a in assets if str(a.get("name", "")).lower().endswith(".exe")]
     for a in exes:
         nm = str(a.get("name", "")).lower()
-        if "streamvault" in nm and "uninstall" not in nm and "setup" not in nm:
+        if ("spotube" in nm or "streamvault" in nm) and "uninstall" not in nm and "setup" not in nm:
             return a
     for a in exes:
         if "uninstall" not in str(a.get("name", "")).lower():
@@ -67,7 +67,7 @@ def _pick_release_asset(assets: list[dict]) -> dict | None:
 
 
 def fetch_latest_release(timeout: float = 8.0) -> ReleaseInfo | None:
-    """Query GitHub Releases for the latest StreamVault release asset."""
+    """Query GitHub Releases for the latest Spotube release asset."""
     data: dict | None = None
     resp = requests.get(LATEST_RELEASE_API, headers=API_HEADERS, timeout=timeout)
     if resp.status_code == 404:
@@ -92,7 +92,7 @@ def fetch_latest_release(timeout: float = 8.0) -> ReleaseInfo | None:
     return ReleaseInfo(
         tag=tag or "latest",
         version=parse_version(tag),
-        asset_name=str(asset.get("name") or "StreamVault.exe"),
+        asset_name=str(asset.get("name") or "Spotube.exe"),
         download_url=str(asset["browser_download_url"]),
         size_bytes=int(asset.get("size") or 0),
     )
@@ -102,12 +102,12 @@ def _get_writable_staging_dir() -> Path:
     app_dir = get_app_dir()
     try:
         app_dir.mkdir(parents=True, exist_ok=True)
-        probe = app_dir / ".sv_write_test"
+        probe = app_dir / ".sp_write_test"
         probe.write_bytes(b"ok")
         probe.unlink(missing_ok=True)
         return app_dir
     except OSError:
-        fallback = Path(tempfile.gettempdir()) / "StreamVault_update"
+        fallback = Path(tempfile.gettempdir()) / "Spotube_update"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
 
@@ -120,7 +120,7 @@ def download_release_asset(
 ) -> Path:
     """Download the release binary with Range resume, stall recovery, and size verification."""
     staging_dir = _get_writable_staging_dir()
-    staging_path = staging_dir / f"{release.asset_name}.sv_update"
+    staging_path = staging_dir / f"{release.asset_name}.sp_update"
     staging_path.unlink(missing_ok=True)
 
     expected_total = max(0, int(release.size_bytes or 0))
@@ -206,7 +206,7 @@ def apply_update_and_restart(staging_path: Path, asset_name: str) -> None:
         target_exe = current_exe.parent / asset_name
         pid = os.getpid()
 
-        bat_fd, bat_path_str = tempfile.mkstemp(prefix="sv_upd_", suffix=".bat")
+        bat_fd, bat_path_str = tempfile.mkstemp(prefix="sp_upd_", suffix=".bat")
         bat_path = Path(bat_path_str)
         os.close(bat_fd)
 
