@@ -151,6 +151,7 @@ from core.updater import (
 from ui.auto_detect_dialog import AutoDetectDialog
 from ui.fluent import (
     PALETTES,
+    THEME_LABELS,
     CardDivider,
     CollapsibleSection,
     FluentButton,
@@ -171,6 +172,7 @@ from ui.fluent import (
     apply_win11_dwm,
 )
 from ui.language_picker import LanguageSearchPicker
+from ui.spotify_taskbar_widget import SpotifyTaskbarWidget
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -901,6 +903,7 @@ class StreamVaultApp(FluentWindow):
         self._detect_in_flight: bool = False
         self._auto_detect_dialog_open: bool = False
         self._active_detect_dialog: AutoDetectDialog | None = None
+        self._taskbar_widget: SpotifyTaskbarWidget | None = None
         self._close_prompt_active: bool = False
         self._force_close: bool = False
         self._close_dialog: CloseConfirmDialog | None = None
@@ -929,6 +932,8 @@ class StreamVaultApp(FluentWindow):
         self._start_geo_locale()
         if self.cfg.auto_detect_enabled:
             self._auto_detect_timer.start()
+        if self.cfg.spotify_taskbar_widget:
+            self._sync_taskbar_widget_state(True)
         self._append_log("INFO", "SYSTEM", f"{APP_NAME} v{APP_VERSION} initialized and ready.")
 
     def _setup_tray_icon(self) -> None:
@@ -1629,9 +1634,14 @@ class StreamVaultApp(FluentWindow):
         t_text.addWidget(self.set_dark_title)
         t_text.addWidget(self.set_dark_sub)
         theme_row.addLayout(t_text, 1)
-        self.tog_dark = FluentToggle(checked=self.cfg.theme == "dark")
-        self.tog_dark.toggled.connect(self._toggle_theme)
-        theme_row.addWidget(self.tog_dark)
+        self.theme_combo = FluentComboBox()
+        self.theme_combo.setMinimumWidth(190)
+        for key, label in THEME_LABELS.items():
+            self.theme_combo.addItem(label, key)
+        cur_t = self.theme_combo.findData(self.cfg.theme)
+        self.theme_combo.setCurrentIndex(max(0, cur_t))
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_combo_changed)
+        theme_row.addWidget(self.theme_combo)
         pref_lay.addLayout(theme_row)
 
         pref_lay.addWidget(CardDivider())
@@ -1680,6 +1690,28 @@ class StreamVaultApp(FluentWindow):
 
         pref_lay.addWidget(CardDivider())
 
+        sp_vid_row = QHBoxLayout()
+        sp_vid_row.setSpacing(14)
+        sp_vid_row.addWidget(_icon_tile("video"))
+        sv_text = QVBoxLayout()
+        sv_text.setSpacing(2)
+        self.set_spotify_video_title = QLabel("Download Video Version for Spotify Songs")
+        self.set_spotify_video_title.setObjectName("SectionTitle")
+        self.set_spotify_video_sub = QLabel(
+            "Automatically prefer and download the official music video (MP4) when resolving Spotify tracks."
+        )
+        self.set_spotify_video_sub.setObjectName("MutedLabel")
+        self.set_spotify_video_sub.setWordWrap(True)
+        sv_text.addWidget(self.set_spotify_video_title)
+        sv_text.addWidget(self.set_spotify_video_sub)
+        sp_vid_row.addLayout(sv_text, 1)
+        self.tog_spotify_video = FluentToggle(checked=self.cfg.spotify_prefer_video)
+        self.tog_spotify_video.toggled.connect(self._on_spotify_video_toggled)
+        sp_vid_row.addWidget(self.tog_spotify_video)
+        pref_lay.addLayout(sp_vid_row)
+
+        pref_lay.addWidget(CardDivider())
+
         auto_det_row = QHBoxLayout()
         auto_det_row.setSpacing(14)
         auto_det_row.addWidget(_icon_tile("link"))
@@ -1699,6 +1731,149 @@ class StreamVaultApp(FluentWindow):
         self.tog_auto_detect.toggled.connect(self._on_auto_detect_toggled)
         auto_det_row.addWidget(self.tog_auto_detect)
         pref_lay.addLayout(auto_det_row)
+
+        pref_lay.addWidget(CardDivider())
+
+        tb_widget_row = QHBoxLayout()
+        tb_widget_row.setSpacing(14)
+        tb_widget_row.addWidget(_icon_tile("audio"))
+        tb_text = QVBoxLayout()
+        tb_text.setSpacing(2)
+        self.set_taskbar_widget_title = QLabel("Spotify Taskbar Widget")
+        self.set_taskbar_widget_title.setObjectName("SectionTitle")
+        self.set_taskbar_widget_sub = QLabel(
+            "Show a compact Spotify now-playing mini-player docked on the Windows taskbar with playback controls."
+        )
+        self.set_taskbar_widget_sub.setObjectName("MutedLabel")
+        self.set_taskbar_widget_sub.setWordWrap(True)
+        tb_text.addWidget(self.set_taskbar_widget_title)
+        tb_text.addWidget(self.set_taskbar_widget_sub)
+        tb_widget_row.addLayout(tb_text, 1)
+        self.tog_taskbar_widget = FluentToggle(checked=self.cfg.spotify_taskbar_widget)
+        self.tog_taskbar_widget.toggled.connect(self._on_taskbar_widget_toggled)
+        tb_widget_row.addWidget(self.tog_taskbar_widget)
+        pref_lay.addLayout(tb_widget_row)
+
+        self.tb_widget_adv_container = QWidget()
+        tb_adv = QVBoxLayout(self.tb_widget_adv_container)
+        tb_adv.setContentsMargins(48, 4, 0, 2)
+        tb_adv.setSpacing(10)
+
+        # Position (Left vs Right beside system tray)
+        pos_row = QHBoxLayout()
+        pos_lbl = QLabel("Taskbar Position")
+        pos_lbl.setObjectName("MutedLabel")
+        self.tb_position_combo = FluentComboBox()
+        self.tb_position_combo.setMinimumWidth(200)
+        self.tb_position_combo.addItem("Left Side", "left")
+        self.tb_position_combo.addItem("Right Side (Near Tray)", "right")
+        self.tb_position_combo.currentIndexChanged.connect(self._on_taskbar_widget_option_changed)
+        pos_row.addWidget(pos_lbl, 1)
+        pos_row.addWidget(self.tb_position_combo)
+        tb_adv.addLayout(pos_row)
+
+        # Horizontal Offset slider
+        off_row = QHBoxLayout()
+        off_lbl = QLabel("Horizontal Offset")
+        off_lbl.setObjectName("MutedLabel")
+        self.tb_offset_val = QLabel(f"{self.cfg.spotify_widget_offset_x} px")
+        self.tb_offset_val.setObjectName("MutedLabel")
+        self.tb_offset_val.setMinimumWidth(52)
+        self.tb_offset_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.tb_offset_slider = FluentSlider(Qt.Horizontal)
+        self.tb_offset_slider.setRange(0, 400)
+        self.tb_offset_slider.setValue(self.cfg.spotify_widget_offset_x)
+        self.tb_offset_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
+        off_row.addWidget(off_lbl, 1)
+        off_row.addWidget(self.tb_offset_slider, 1)
+        off_row.addWidget(self.tb_offset_val)
+        tb_adv.addLayout(off_row)
+
+        # Widget Width slider
+        wid_row = QHBoxLayout()
+        wid_lbl = QLabel("Widget Width")
+        wid_lbl.setObjectName("MutedLabel")
+        self.tb_width_val = QLabel(f"{self.cfg.spotify_widget_width} px")
+        self.tb_width_val.setObjectName("MutedLabel")
+        self.tb_width_val.setMinimumWidth(52)
+        self.tb_width_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.tb_width_slider = FluentSlider(Qt.Horizontal)
+        self.tb_width_slider.setRange(220, 520)
+        self.tb_width_slider.setValue(self.cfg.spotify_widget_width)
+        self.tb_width_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
+        wid_row.addWidget(wid_lbl, 1)
+        wid_row.addWidget(self.tb_width_slider, 1)
+        wid_row.addWidget(self.tb_width_val)
+        tb_adv.addLayout(wid_row)
+
+        # Text Size slider
+        fnt_row = QHBoxLayout()
+        fnt_lbl = QLabel("Text Size")
+        fnt_lbl.setObjectName("MutedLabel")
+        self.tb_font_val = QLabel(f"{self.cfg.spotify_widget_font_size} pt")
+        self.tb_font_val.setObjectName("MutedLabel")
+        self.tb_font_val.setMinimumWidth(52)
+        self.tb_font_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.tb_font_slider = FluentSlider(Qt.Horizontal)
+        self.tb_font_slider.setRange(8, 14)
+        self.tb_font_slider.setValue(self.cfg.spotify_widget_font_size)
+        self.tb_font_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
+        fnt_row.addWidget(fnt_lbl, 1)
+        fnt_row.addWidget(self.tb_font_slider, 1)
+        fnt_row.addWidget(self.tb_font_val)
+        tb_adv.addLayout(fnt_row)
+
+        # Opacity slider
+        opa_row = QHBoxLayout()
+        opa_lbl = QLabel("Background Opacity")
+        opa_lbl.setObjectName("MutedLabel")
+        self.tb_opacity_val = QLabel(f"{self.cfg.spotify_widget_opacity}%")
+        self.tb_opacity_val.setObjectName("MutedLabel")
+        self.tb_opacity_val.setMinimumWidth(52)
+        self.tb_opacity_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.tb_opacity_slider = FluentSlider(Qt.Horizontal)
+        self.tb_opacity_slider.setRange(40, 100)
+        self.tb_opacity_slider.setValue(self.cfg.spotify_widget_opacity)
+        self.tb_opacity_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
+        opa_row.addWidget(opa_lbl, 1)
+        opa_row.addWidget(self.tb_opacity_slider, 1)
+        opa_row.addWidget(self.tb_opacity_val)
+        tb_adv.addLayout(opa_row)
+
+        # Toggle grid for visual elements
+        tb_toggles_grid = QGridLayout()
+        tb_toggles_grid.setHorizontalSpacing(24)
+        tb_toggles_grid.setVerticalSpacing(8)
+
+        self.tb_chk_thumb = FluentCheckBox("Show album thumbnail")
+        self.tb_chk_thumb.setChecked(self.cfg.spotify_widget_show_thumb)
+        self.tb_chk_thumb.toggled.connect(self._on_taskbar_widget_option_changed)
+
+        self.tb_chk_controls = FluentCheckBox("Show playback controls")
+        self.tb_chk_controls.setChecked(self.cfg.spotify_widget_show_controls)
+        self.tb_chk_controls.toggled.connect(self._on_taskbar_widget_option_changed)
+
+        self.tb_chk_artist = FluentCheckBox("Show artist name")
+        self.tb_chk_artist.setChecked(self.cfg.spotify_widget_show_artist)
+        self.tb_chk_artist.toggled.connect(self._on_taskbar_widget_option_changed)
+
+        self.tb_chk_progress = FluentCheckBox("Show progress bar")
+        self.tb_chk_progress.setChecked(self.cfg.spotify_widget_show_progress)
+        self.tb_chk_progress.toggled.connect(self._on_taskbar_widget_option_changed)
+
+        self.tb_chk_autohide = FluentCheckBox("Auto-hide when Spotify is closed")
+        self.tb_chk_autohide.setChecked(self.cfg.spotify_widget_auto_hide)
+        self.tb_chk_autohide.toggled.connect(self._on_taskbar_widget_option_changed)
+
+        tb_toggles_grid.addWidget(self.tb_chk_thumb, 0, 0)
+        tb_toggles_grid.addWidget(self.tb_chk_controls, 0, 1)
+        tb_toggles_grid.addWidget(self.tb_chk_artist, 1, 0)
+        tb_toggles_grid.addWidget(self.tb_chk_progress, 1, 1)
+        tb_toggles_grid.addWidget(self.tb_chk_autohide, 2, 0, 1, 2)
+        tb_adv.addLayout(tb_toggles_grid)
+
+        self.tb_widget_adv_container.setVisible(self.cfg.spotify_taskbar_widget)
+        pref_lay.addWidget(self.tb_widget_adv_container)
 
         layout.addWidget(pref_card)
 
@@ -1872,6 +2047,8 @@ class StreamVaultApp(FluentWindow):
         self.set_strict_sub.setText(self._t("set_search_style_sub"))
         self.set_autodetect_title.setText(self._t("set_autodetect_title"))
         self.set_autodetect_sub.setText(self._t("set_autodetect_sub"))
+        self.set_taskbar_widget_title.setText(self._t("set_taskbar_widget_title"))
+        self.set_taskbar_widget_sub.setText(self._t("set_taskbar_widget_sub"))
         self.lbl_search_style.setText(self._t("lbl_search_style"))
         self.dl_search_style_combo.setItemText(0, self._t("style_simple"))
         self.dl_search_style_combo.setItemText(1, self._t("style_strict"))
@@ -1905,6 +2082,26 @@ class StreamVaultApp(FluentWindow):
         tier_idx = self.settings_tier_control.findData(self.cfg.download_settings_tier)
         self.settings_tier_control.setCurrentIndex(max(0, tier_idx))
         self.tog_auto_detect.setChecked(self.cfg.auto_detect_enabled)
+        self.tog_spotify_video.setChecked(self.cfg.spotify_prefer_video)
+        t_idx = self.theme_combo.findData(self.cfg.theme)
+        self.theme_combo.setCurrentIndex(max(0, t_idx))
+        self.tog_taskbar_widget.setChecked(self.cfg.spotify_taskbar_widget)
+        tb_pos_idx = self.tb_position_combo.findData(self.cfg.spotify_widget_position)
+        self.tb_position_combo.setCurrentIndex(max(0, tb_pos_idx))
+        self.tb_offset_slider.setValue(self.cfg.spotify_widget_offset_x)
+        self.tb_offset_val.setText(f"{self.cfg.spotify_widget_offset_x} px")
+        self.tb_width_slider.setValue(self.cfg.spotify_widget_width)
+        self.tb_width_val.setText(f"{self.cfg.spotify_widget_width} px")
+        self.tb_font_slider.setValue(self.cfg.spotify_widget_font_size)
+        self.tb_font_val.setText(f"{self.cfg.spotify_widget_font_size} pt")
+        self.tb_opacity_slider.setValue(self.cfg.spotify_widget_opacity)
+        self.tb_opacity_val.setText(f"{self.cfg.spotify_widget_opacity}%")
+        self.tb_chk_thumb.setChecked(self.cfg.spotify_widget_show_thumb)
+        self.tb_chk_controls.setChecked(self.cfg.spotify_widget_show_controls)
+        self.tb_chk_artist.setChecked(self.cfg.spotify_widget_show_artist)
+        self.tb_chk_progress.setChecked(self.cfg.spotify_widget_show_progress)
+        self.tb_chk_autohide.setChecked(self.cfg.spotify_widget_auto_hide)
+        self.tb_widget_adv_container.setVisible(self.cfg.spotify_taskbar_widget)
 
         idx = self.mode_control.findData(self.cfg.mode)
         self.mode_control.setCurrentIndex(max(0, idx))
@@ -2043,6 +2240,75 @@ class StreamVaultApp(FluentWindow):
         else:
             self._auto_detect_timer.stop()
 
+    def _on_spotify_video_toggled(self, checked: bool) -> None:
+        if getattr(self, "_loading", False):
+            return
+        self.cfg.spotify_prefer_video = bool(checked)
+        self.cfg.save()
+
+    def _apply_taskbar_widget_options(self) -> None:
+        if self._taskbar_widget is None:
+            return
+        self._taskbar_widget.apply_options(
+            position=self.cfg.spotify_widget_position,
+            offset_x=self.cfg.spotify_widget_offset_x,
+            width=self.cfg.spotify_widget_width,
+            font_size=self.cfg.spotify_widget_font_size,
+            opacity=self.cfg.spotify_widget_opacity,
+            show_thumb=self.cfg.spotify_widget_show_thumb,
+            show_controls=self.cfg.spotify_widget_show_controls,
+            show_artist=self.cfg.spotify_widget_show_artist,
+            show_progress=self.cfg.spotify_widget_show_progress,
+            auto_hide=self.cfg.spotify_widget_auto_hide,
+        )
+
+    def _sync_taskbar_widget_state(self, enabled: bool) -> None:
+        if hasattr(self, "tb_widget_adv_container"):
+            self.tb_widget_adv_container.setVisible(bool(enabled))
+        if enabled:
+            if self._taskbar_widget is None:
+                self._taskbar_widget = SpotifyTaskbarWidget(theme=self.theme_mode)
+                self._taskbar_widget.disable_requested.connect(self._on_taskbar_widget_disable_requested)
+                self._taskbar_widget.open_app_requested.connect(self._restore_from_tray)
+            else:
+                self._taskbar_widget.set_theme(self.theme_mode)
+            self._apply_taskbar_widget_options()
+            self._taskbar_widget.start()
+        elif self._taskbar_widget is not None:
+            self._taskbar_widget.stop()
+
+    def _on_taskbar_widget_toggled(self, checked: bool) -> None:
+        if getattr(self, "_loading", False):
+            return
+        self.cfg.spotify_taskbar_widget = bool(checked)
+        self.cfg.save()
+        self._sync_taskbar_widget_state(bool(checked))
+
+    def _on_taskbar_widget_option_changed(self, _value=None) -> None:
+        if getattr(self, "_loading", False):
+            return
+        self.cfg.spotify_widget_position = str(self.tb_position_combo.currentData() or "left")
+        self.cfg.spotify_widget_offset_x = int(self.tb_offset_slider.value())
+        self.cfg.spotify_widget_width = int(self.tb_width_slider.value())
+        self.cfg.spotify_widget_font_size = int(self.tb_font_slider.value())
+        self.cfg.spotify_widget_opacity = int(self.tb_opacity_slider.value())
+        self.cfg.spotify_widget_show_thumb = self.tb_chk_thumb.isChecked()
+        self.cfg.spotify_widget_show_controls = self.tb_chk_controls.isChecked()
+        self.cfg.spotify_widget_show_artist = self.tb_chk_artist.isChecked()
+        self.cfg.spotify_widget_show_progress = self.tb_chk_progress.isChecked()
+        self.cfg.spotify_widget_auto_hide = self.tb_chk_autohide.isChecked()
+
+        self.tb_offset_val.setText(f"{self.cfg.spotify_widget_offset_x} px")
+        self.tb_width_val.setText(f"{self.cfg.spotify_widget_width} px")
+        self.tb_font_val.setText(f"{self.cfg.spotify_widget_font_size} pt")
+        self.tb_opacity_val.setText(f"{self.cfg.spotify_widget_opacity}%")
+
+        self.cfg.save()
+        self._apply_taskbar_widget_options()
+
+    def _on_taskbar_widget_disable_requested(self) -> None:
+        self.tog_taskbar_widget.setChecked(False)
+
     def _on_dl_search_style_changed(self) -> None:
         if getattr(self, "_loading", False):
             return
@@ -2096,6 +2362,18 @@ class StreamVaultApp(FluentWindow):
         tier = str(self.settings_tier_control.currentData() or "default")
         self.cfg.download_settings_tier = "advanced" if tier == "advanced" else "default"
         self.cfg.auto_detect_enabled = self.tog_auto_detect.isChecked()
+        self.cfg.spotify_prefer_video = self.tog_spotify_video.isChecked()
+        self.cfg.spotify_taskbar_widget = self.tog_taskbar_widget.isChecked()
+        self.cfg.spotify_widget_position = str(self.tb_position_combo.currentData() or "left")
+        self.cfg.spotify_widget_offset_x = int(self.tb_offset_slider.value())
+        self.cfg.spotify_widget_width = int(self.tb_width_slider.value())
+        self.cfg.spotify_widget_font_size = int(self.tb_font_slider.value())
+        self.cfg.spotify_widget_opacity = int(self.tb_opacity_slider.value())
+        self.cfg.spotify_widget_show_thumb = self.tb_chk_thumb.isChecked()
+        self.cfg.spotify_widget_show_controls = self.tb_chk_controls.isChecked()
+        self.cfg.spotify_widget_show_artist = self.tb_chk_artist.isChecked()
+        self.cfg.spotify_widget_show_progress = self.tb_chk_progress.isChecked()
+        self.cfg.spotify_widget_auto_hide = self.tb_chk_autohide.isChecked()
         mode = str(self.mode_control.currentData() or "video")
         self.cfg.mode = mode
         if mode == "audio":
@@ -2166,8 +2444,18 @@ class StreamVaultApp(FluentWindow):
         path.mkdir(parents=True, exist_ok=True)
         _open_local_path(path)
 
+    def _on_theme_combo_changed(self) -> None:
+        if getattr(self, "_loading", False):
+            return
+        theme = str(self.theme_combo.currentData() or "dark")
+        self._apply_selected_theme(theme)
+
     def _toggle_theme(self, dark: bool) -> None:
-        theme = "dark" if dark else "light"
+        self._apply_selected_theme("dark" if dark else "light")
+
+    def _apply_selected_theme(self, theme: str) -> None:
+        if theme not in PALETTES:
+            theme = "dark"
         self.cfg.theme = theme
         self.cfg.save()
         self.apply_theme(theme)
@@ -2175,6 +2463,8 @@ class StreamVaultApp(FluentWindow):
         self.setWindowIcon(icon)
         if getattr(self, "_tray_icon", None) is not None:
             self._tray_icon.setIcon(icon)
+        if getattr(self, "_taskbar_widget", None) is not None:
+            self._taskbar_widget.set_theme(theme)
         self.lang_picker.refreshTheme()
         self.info_bar._refresh_style()
         self._rerender_logs()
@@ -2826,6 +3116,8 @@ class StreamVaultApp(FluentWindow):
         self._cancel_event.set()
         self._auto_detect_timer.stop()
         self._auto_inspect_timer.stop()
+        if self._taskbar_widget is not None:
+            self._taskbar_widget.stop()
         shutdown_auto_detector()
         if self._active_detect_dialog is not None:
             try:
