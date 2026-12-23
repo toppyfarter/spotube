@@ -59,6 +59,8 @@ FEATURE_TRANSLATIONS: dict[str, dict[str, str]] = {
         "default_preset_hint": "Balanced preset · 1080p MP4 / 320 kbps MP3 · CRF 23 · Thumbnail & Metadata",
         "set_autodetect_title": "Auto-Detect Links (Browser & Spotify App)",
         "set_autodetect_sub": "Automatically detect songs or playlists opened in your browser or Spotify app, fetch details from the server, and show a topmost popup.",
+        "set_taskbar_widget_title": "Spotify Taskbar Widget",
+        "set_taskbar_widget_sub": "Show a compact Spotify now-playing mini-player docked on the Windows taskbar with playback controls.",
         "style_simple": "Simple",
         "style_strict": "Strict",
     },
