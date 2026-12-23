@@ -72,7 +72,7 @@ class MediaPreview:
     spotify_tracks: list[SpotifyTrack] | None = None
     entries: list[PlaylistEntry] | None = None
     canonical_url: str = ""
-    collection_kind: str = ""  # "track" | "album" | "playlist" | "artist" | "video"
+    collection_kind: str = ""  # "track" | "album" | "playlist" | "artist" | "show" | "episode" | "video"
     catalog_log_path: str = ""
 
 
@@ -182,7 +182,7 @@ def inspect_url(url: str) -> MediaPreview:
 
     if is_spotify_url(clean_url):
         col = resolve_spotify_url(clean_url)
-        is_pl = col.kind in ("album", "playlist", "artist")
+        is_pl = col.kind in ("album", "playlist", "artist", "show")
         entries: list[PlaylistEntry] | None = None
         if is_pl:
             entries = [
@@ -1160,7 +1160,7 @@ def _download_spotify(
 
     target_dir = (
         out_dir / _sanitize_filename(col.title)
-        if col.kind in ("album", "playlist", "artist") and len(col.tracks) > 1
+        if col.kind in ("album", "playlist", "artist", "show") and len(col.tracks) > 1
         else out_dir
     )
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1194,6 +1194,94 @@ def _download_spotify(
                     _format_bytes_speed(d.get("speed")),
                     _format_eta(d.get("eta")),
                 )
+
+        # Direct podcast RSS audio download (for Spotify episodes & shows)
+        if track.audio_url:
+            import requests as _req
+            import subprocess as _sp
+
+            out_ext = cfg.audio_format or "mp3"
+            parsed_ext = Path(urlparse(track.audio_url).path).suffix.lstrip(".").lower()
+            if parsed_ext not in ("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"):
+                parsed_ext = "mp3"
+            raw_path = target_dir / f"{safe_name}.__podtmp__.{parsed_ext}"
+            expected = target_dir / f"{safe_name}.{out_ext}"
+            on_progress(base_pct, f"[{pos}/{total_tracks}] Downloading podcast: {track.display_name}", "", "")
+            on_log("INFO", "SPOTIFY", f"Downloading podcast [{pos}/{total_tracks}]: {track.display_name}")
+            try:
+                with _req.get(
+                    track.audio_url,
+                    stream=True,
+                    timeout=30,
+                    headers={"User-Agent": "Spotube/1.5"},
+                ) as resp:
+                    resp.raise_for_status()
+                    total_bytes = int(resp.headers.get("Content-Length") or 0)
+                    done_bytes = 0
+                    t_start = time.monotonic()
+                    with open(raw_path, "wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=1024 * 64):
+                            if cancel_event.is_set():
+                                raise DownloadCancelled("Cancelled by user.")
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            done_bytes += len(chunk)
+                            elapsed = max(0.001, time.monotonic() - t_start)
+                            spd = done_bytes / elapsed
+                            frac = (done_bytes / total_bytes) if total_bytes > 0 else 0.0
+                            eta = int((total_bytes - done_bytes) / spd) if (total_bytes > 0 and spd > 0) else None
+                            on_progress(
+                                base_pct + frac * span * 0.9,
+                                f"[{pos}/{total_tracks}] {track.display_name}",
+                                _format_bytes_speed(spd),
+                                _format_eta(eta),
+                            )
+
+                if parsed_ext == out_ext:
+                    if expected.exists():
+                        expected.unlink(missing_ok=True)
+                    raw_path.replace(expected)
+                else:
+                    ffmpeg_bin = find_binary("ffmpeg")
+                    if not ffmpeg_bin:
+                        if expected.exists():
+                            expected.unlink(missing_ok=True)
+                        raw_path.replace(target_dir / f"{safe_name}.{parsed_ext}")
+                        expected = target_dir / f"{safe_name}.{parsed_ext}"
+                    else:
+                        conv_cmd = [ffmpeg_bin, "-y", "-i", str(raw_path), "-vn", str(expected)]
+                        flags = getattr(_sp, "CREATE_NO_WINDOW", 0)
+                        _sp.run(conv_cmd, check=True, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, creationflags=flags)
+                        raw_path.unlink(missing_ok=True)
+
+                if expected.exists():
+                    if supports_thumb:
+                        _ensure_windows_thumbnail_embedded(
+                            expected,
+                            None,
+                            track.cover_url or col.cover_url,
+                            on_log,
+                        )
+                    else:
+                        _cleanup_sidecar_thumbnails(expected)
+                    saved_files.append(expected)
+                    record_download(
+                        title=track.title,
+                        artist=track.artist,
+                        file_path=str(expected),
+                        url=track.track_url or url,
+                        source="spotify",
+                        fmt=expected.suffix.lstrip(".").lower() or out_ext,
+                        collection=col.title if col.kind in ("album", "playlist", "artist", "show") else "",
+                    )
+                continue
+            except DownloadCancelled:
+                raw_path.unlink(missing_ok=True)
+                raise
+            except Exception as pod_exc:
+                raw_path.unlink(missing_ok=True)
+                on_log("WARN", "SPOTIFY", f"Direct podcast download failed ({pod_exc}); falling back to search.")
 
         used_default_search = False
         if style == "strict":
@@ -1296,7 +1384,7 @@ def _download_spotify(
                 url=track.track_url or url,
                 source="spotify",
                 fmt=out_ext,
-                collection=col.title if col.kind in ("album", "playlist", "artist") else "",
+                collection=col.title if col.kind in ("album", "playlist", "artist", "show") else "",
             )
 
     summary = f"Completed {len(saved_files)}/{total_tracks} track(s)"
