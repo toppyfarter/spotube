@@ -918,7 +918,11 @@ def _download_youtube(
     return unique_results
 
 
-def _score_spotify_candidate(track: SpotifyTrack, entry: dict) -> float | None:
+def _score_spotify_candidate(
+    track: SpotifyTrack,
+    entry: dict,
+    prefer_video: bool = False,
+) -> float | None:
     """Strictly score a YouTube search result against a SpotifyTrack."""
     raw_title = str(entry.get("title") or "")
     raw_channel = str(entry.get("uploader") or entry.get("channel") or "")
@@ -972,14 +976,35 @@ def _score_spotify_candidate(track: SpotifyTrack, entry: dict) -> float | None:
     cand_dur = float(entry.get("duration") or 0)
     track_dur = track.duration_ms / 1000.0 if track.duration_ms else 0.0
     dur_diff = abs(cand_dur - track_dur) if (cand_dur > 0 and track_dur > 0) else None
-    if dur_diff is not None and dur_diff > 20.0:
+    max_dur_diff = 45.0 if prefer_video else 20.0
+    if dur_diff is not None and dur_diff > max_dur_diff:
         return None
 
+    is_music_video = any(
+        kw in cand_title
+        for kw in ("official music video", "official video", "music video", "official mv", " mv")
+    )
+    is_audio_only = (
+        is_topic
+        or "official audio" in cand_title
+        or "provided to youtube" in _norm(str(entry.get("description") or ""))
+    )
+
     score = 0.0
-    if is_topic:
-        score += 120.0
-    elif channel_matches_artist:
-        score += 55.0
+    if prefer_video:
+        if is_music_video:
+            score += 140.0
+        if channel_matches_artist and not is_topic:
+            score += 75.0
+        elif is_topic:
+            score -= 35.0
+        if is_audio_only and not is_music_video:
+            score -= 20.0
+    else:
+        if is_topic:
+            score += 120.0
+        elif channel_matches_artist:
+            score += 55.0
     if title_has_artist:
         score += 25.0
     if cand_title == core_track or cand_title == _norm(f"{track.primary_artist} {core_track}"):
@@ -989,9 +1014,7 @@ def _score_spotify_candidate(track: SpotifyTrack, entry: dict) -> float | None:
             score += 30.0
         elif dur_diff <= 10.0:
             score += 15.0
-    if "official audio" in cand_title or "provided to youtube" in _norm(
-        str(entry.get("description") or "")
-    ):
+    if not prefer_video and is_audio_only:
         score += 15.0
     return score
 
@@ -1000,13 +1023,20 @@ def _find_strict_spotify_url(
     track: SpotifyTrack,
     cancel_event: threading.Event,
     on_log: LogCallback,
+    prefer_video: bool = False,
 ) -> str | None:
     """Search YouTube and return the best strictly-verified match URL, or None."""
     queries = []
     if track.primary_artist:
-        queries.append(f"ytsearch10:{track.primary_artist} - {track.title} Topic")
+        if prefer_video:
+            queries.append(f"ytsearch10:{track.primary_artist} - {track.title} official music video")
+            queries.append(f"ytsearch8:{track.primary_artist} - {track.title} official video")
+        else:
+            queries.append(f"ytsearch10:{track.primary_artist} - {track.title} Topic")
         queries.append(f"ytsearch8:{track.primary_artist} - {track.title}")
     else:
+        if prefer_video:
+            queries.append(f"ytsearch10:{track.title} official music video")
         queries.append(f"ytsearch10:{track.title}")
 
     search_opts = {
@@ -1032,7 +1062,7 @@ def _find_strict_spotify_url(
             for entry in entries:
                 if not isinstance(entry, dict):
                     continue
-                sc = _score_spotify_candidate(track, entry)
+                sc = _score_spotify_candidate(track, entry, prefer_video=prefer_video)
                 if sc is not None and sc > best_score:
                     vid_url = entry.get("url") or entry.get("webpage_url")
                     if vid_url and not str(vid_url).startswith("http"):
@@ -1118,50 +1148,81 @@ def _download_spotify(
                 "",
                 "",
             )
-            target_url = _find_strict_spotify_url(track, cancel_event, on_log)
+            prefer_video = bool(getattr(cfg, "spotify_prefer_video", False))
+            target_url = _find_strict_spotify_url(
+                track,
+                cancel_event,
+                on_log,
+                prefer_video=prefer_video,
+            )
             if not target_url:
                 skipped += 1
                 on_log("WARN", "SPOTIFY", f"Skipped (no exact artist/title match): {track.display_name}")
                 continue
         else:
-            target_url = track.search_query
+            prefer_video = bool(getattr(cfg, "spotify_prefer_video", False))
+            target_url = f"{track.search_query} official music video" if prefer_video else track.search_query
             used_default_search = True
 
-        postprocessors: list[dict] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": cfg.audio_format,
-                "preferredquality": quality,
+        if prefer_video:
+            vid_fmt = cfg.video_format or "mp4"
+            postprocessors = []
+            if cfg.embed_metadata:
+                postprocessors.append({"key": "FFmpegMetadata"})
+            ydl_opts = {
+                "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "merge_output_format": vid_fmt,
+                "outtmpl": str(target_dir / f"{safe_name}.%(ext)s"),
+                "progress_hooks": [hook],
+                "logger": _YdlLogger(on_log),
+                "postprocessors": postprocessors,
+                "writethumbnail": supports_thumb,
+                "quiet": True,
+                "no_warnings": False,
+                "windowsfilenames": True,
             }
-        ]
-        if cfg.embed_metadata:
-            postprocessors.append({"key": "FFmpegMetadata"})
+            out_ext = vid_fmt
+        else:
+            postprocessors = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": cfg.audio_format,
+                    "preferredquality": quality,
+                }
+            ]
+            if cfg.embed_metadata:
+                postprocessors.append({"key": "FFmpegMetadata"})
 
-        ydl_opts: dict = {
-            "format": "bestaudio/best",
-            "outtmpl": str(target_dir / f"{safe_name}.%(ext)s"),
-            "progress_hooks": [hook],
-            "logger": _YdlLogger(on_log),
-            "postprocessors": postprocessors,
-            "writethumbnail": supports_thumb,
-            "quiet": True,
-            "no_warnings": False,
-            "windowsfilenames": True,
-        }
-        if cfg.embed_metadata and cfg.audio_format == "mp3":
-            ydl_opts["postprocessor_args"] = {"ffmpegmetadata": ["-id3v2_version", "3"]}
+            ydl_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": str(target_dir / f"{safe_name}.%(ext)s"),
+                "progress_hooks": [hook],
+                "logger": _YdlLogger(on_log),
+                "postprocessors": postprocessors,
+                "writethumbnail": supports_thumb,
+                "quiet": True,
+                "no_warnings": False,
+                "windowsfilenames": True,
+            }
+            if cfg.embed_metadata and cfg.audio_format == "mp3":
+                ydl_opts["postprocessor_args"] = {"ffmpegmetadata": ["-id3v2_version", "3"]}
+            out_ext = cfg.audio_format
         if used_default_search:
             ydl_opts["default_search"] = "ytsearch1"
         if ffmpeg_dir:
             ydl_opts["ffmpeg_location"] = ffmpeg_dir
 
         on_progress(base_pct, f"[{pos}/{total_tracks}] Downloading: {track.display_name}", "", "")
-        on_log("INFO", "SPOTIFY", f"Downloading [{pos}/{total_tracks}]: {track.display_name}")
+        on_log(
+            "INFO",
+            "SPOTIFY",
+            f"Downloading{' (video)' if prefer_video else ''} [{pos}/{total_tracks}]: {track.display_name}",
+        )
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([target_url])
 
-        expected = target_dir / f"{safe_name}.{cfg.audio_format}"
+        expected = target_dir / f"{safe_name}.{out_ext}"
         if expected.exists():
             if supports_thumb:
                 _ensure_windows_thumbnail_embedded(
