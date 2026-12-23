@@ -76,7 +76,7 @@ except ImportError as _qt_exc:
             f"PySide6 failed to load QtCore:\n{_qt_exc}\n\n"
             "Please install or repair the Microsoft Visual C++ 2015-2022 Redistributable (x64) "
             "or run setup_runtime.cmd / setup_local.cmd.",
-            "StreamVault — Missing Runtime DLL",
+            "Spotube — Missing Runtime DLL",
             0x10,
         )
     raise
@@ -132,6 +132,12 @@ from core.downloader import (
     inspect_url,
     is_soundcloud_url,
 )
+from core.download_log import (
+    clear_download_history,
+    get_download_log_path,
+    load_download_history,
+    open_path_in_os,
+)
 from core.geo_locale import detect_ip_language
 from core.i18n import (
     LANGUAGES,
@@ -141,6 +147,7 @@ from core.i18n import (
     tr,
 )
 from core.spotify_resolver import is_spotify_url
+from core.startup import is_startup_enabled, set_startup_enabled
 from core.updater import (
     ReleaseInfo,
     apply_update_and_restart,
@@ -169,6 +176,8 @@ from ui.fluent import (
     NavRail,
     NavRailButton,
     SlideFadeStackedWidget,
+    animate_fade_visibility,
+    animate_window_fade_in,
     apply_win11_dwm,
 )
 from ui.language_picker import LanguageSearchPicker
@@ -406,6 +415,7 @@ class CloseConfirmDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         apply_win11_dwm(self, "light" if self._theme_mode == "light" else "dark")
+        animate_window_fade_in(self, duration_ms=160)
 
     def _on_minimize(self) -> None:
         self.choice = "minimize"
@@ -781,7 +791,7 @@ class InspectWorker(QObject):
 
 
 class GeoLocaleWorker(QObject):
-    """Silently resolves the user's IP country into a StreamVault language code."""
+    """Silently resolves the user's IP country into a Spotube language code."""
 
     detected = Signal(str, str, str)
     def run(self) -> None:
@@ -876,7 +886,7 @@ class DownloadWorker(QObject):
             self.failed.emit(str(exc))
 
 
-class StreamVaultApp(FluentWindow):
+class SpotubeApp(FluentWindow):
     def __init__(self) -> None:
         self.cfg = AppConfig.load()
         self._detected_lang: str = "en"
@@ -899,6 +909,7 @@ class StreamVaultApp(FluentWindow):
         self._last_preview_url: str = ""
         self._last_preview: MediaPreview | None = None
         self._playlist_checks: list[tuple[int, FluentCheckBox]] = []
+        self._playlist_rows: list[tuple[QWidget, str]] = []
         self._seen_detected_keys: set[str] = set()
         self._detect_in_flight: bool = False
         self._auto_detect_dialog_open: bool = False
@@ -927,6 +938,7 @@ class StreamVaultApp(FluentWindow):
         self._build_ui()
         self._sync_from_config()
         self._retranslate_ui()
+        self._load_persisted_history()
         if self.cfg.window_maximized:
             self.setWindowState(self.windowState() | Qt.WindowMaximized)
         self._start_geo_locale()
@@ -943,7 +955,7 @@ class StreamVaultApp(FluentWindow):
         tray = QSystemTrayIcon(_make_tray_icon(self.theme_mode), self)
         tray.setToolTip(APP_NAME)
         menu = QMenu()
-        self._tray_open_action = QAction("Open", self)
+        self._tray_open_action = QAction(self._t("tray_open"), self)
         self._tray_open_action.triggered.connect(self._restore_from_tray)
         self._tray_quit_action = QAction(self._t("close_dlg_quit"), self)
         self._tray_quit_action.triggered.connect(self._quit_from_tray)
@@ -1262,6 +1274,13 @@ class StreamVaultApp(FluentWindow):
         pl_hdr_row.addWidget(self.btn_pl_none)
         pl_lay.addLayout(pl_hdr_row)
 
+        self.pl_filter_input = QLineEdit()
+        self.pl_filter_input.setClearButtonEnabled(True)
+        self.pl_filter_input.setFixedHeight(28)
+        self.pl_filter_input.textChanged.connect(self._filter_playlist_items)
+        self.pl_filter_input.setVisible(False)
+        pl_lay.addWidget(self.pl_filter_input)
+
         self.pl_scroll = QScrollArea()
         self.pl_scroll.setWidgetResizable(True)
         self.pl_scroll.setFixedHeight(190)
@@ -1568,11 +1587,14 @@ class StreamVaultApp(FluentWindow):
         hdr_text.addWidget(self.hist_sub_lbl)
         header_row.addLayout(hdr_text, 1)
 
+        self.btn_open_log_file = FluentButton("", variant="subtle", icon_name="info")
+        self.btn_open_log_file.clicked.connect(self._open_download_log_file)
         self.btn_clear_history = FluentButton("", variant="subtle", icon_name="trash")
         self.btn_clear_history.setVisible(False)
         self.btn_clear_history.clicked.connect(self._clear_history)
         self.btn_open_downloads = FluentButton("", icon_name="external")
         self.btn_open_downloads.clicked.connect(self._open_download_dir)
+        header_row.addWidget(self.btn_open_log_file)
         header_row.addWidget(self.btn_clear_history)
         header_row.addWidget(self.btn_open_downloads)
         layout.addLayout(header_row)
@@ -1695,11 +1717,9 @@ class StreamVaultApp(FluentWindow):
         sp_vid_row.addWidget(_icon_tile("video"))
         sv_text = QVBoxLayout()
         sv_text.setSpacing(2)
-        self.set_spotify_video_title = QLabel("Download Video Version for Spotify Songs")
+        self.set_spotify_video_title = QLabel()
         self.set_spotify_video_title.setObjectName("SectionTitle")
-        self.set_spotify_video_sub = QLabel(
-            "Automatically prefer and download the official music video (MP4) when resolving Spotify tracks."
-        )
+        self.set_spotify_video_sub = QLabel()
         self.set_spotify_video_sub.setObjectName("MutedLabel")
         self.set_spotify_video_sub.setWordWrap(True)
         sv_text.addWidget(self.set_spotify_video_title)
@@ -1717,11 +1737,9 @@ class StreamVaultApp(FluentWindow):
         auto_det_row.addWidget(_icon_tile("link"))
         ad_text = QVBoxLayout()
         ad_text.setSpacing(2)
-        self.set_autodetect_title = QLabel("Auto-Detect Links (Browser & Spotify App)")
+        self.set_autodetect_title = QLabel()
         self.set_autodetect_title.setObjectName("SectionTitle")
-        self.set_autodetect_sub = QLabel(
-            "Automatically detect songs or playlists opened in your browser or Spotify app, fetch details from the server, and show a topmost popup."
-        )
+        self.set_autodetect_sub = QLabel()
         self.set_autodetect_sub.setObjectName("MutedLabel")
         self.set_autodetect_sub.setWordWrap(True)
         ad_text.addWidget(self.set_autodetect_title)
@@ -1734,16 +1752,34 @@ class StreamVaultApp(FluentWindow):
 
         pref_lay.addWidget(CardDivider())
 
+        startup_row = QHBoxLayout()
+        startup_row.setSpacing(14)
+        startup_row.addWidget(_icon_tile("refresh"))
+        st_text = QVBoxLayout()
+        st_text.setSpacing(2)
+        self.set_startup_title = QLabel()
+        self.set_startup_title.setObjectName("SectionTitle")
+        self.set_startup_sub = QLabel()
+        self.set_startup_sub.setObjectName("MutedLabel")
+        self.set_startup_sub.setWordWrap(True)
+        st_text.addWidget(self.set_startup_title)
+        st_text.addWidget(self.set_startup_sub)
+        startup_row.addLayout(st_text, 1)
+        self.tog_startup = FluentToggle(checked=self.cfg.run_at_startup)
+        self.tog_startup.toggled.connect(self._on_startup_toggled)
+        startup_row.addWidget(self.tog_startup)
+        pref_lay.addLayout(startup_row)
+
+        pref_lay.addWidget(CardDivider())
+
         tb_widget_row = QHBoxLayout()
         tb_widget_row.setSpacing(14)
         tb_widget_row.addWidget(_icon_tile("audio"))
         tb_text = QVBoxLayout()
         tb_text.setSpacing(2)
-        self.set_taskbar_widget_title = QLabel("Spotify Taskbar Widget")
+        self.set_taskbar_widget_title = QLabel()
         self.set_taskbar_widget_title.setObjectName("SectionTitle")
-        self.set_taskbar_widget_sub = QLabel(
-            "Show a compact Spotify now-playing mini-player docked on the Windows taskbar with playback controls."
-        )
+        self.set_taskbar_widget_sub = QLabel()
         self.set_taskbar_widget_sub.setObjectName("MutedLabel")
         self.set_taskbar_widget_sub.setWordWrap(True)
         tb_text.addWidget(self.set_taskbar_widget_title)
@@ -1759,23 +1795,21 @@ class StreamVaultApp(FluentWindow):
         tb_adv.setContentsMargins(48, 4, 0, 2)
         tb_adv.setSpacing(10)
 
-        # Position (Left vs Right beside system tray)
         pos_row = QHBoxLayout()
-        pos_lbl = QLabel("Taskbar Position")
-        pos_lbl.setObjectName("MutedLabel")
+        self.tb_pos_lbl = QLabel()
+        self.tb_pos_lbl.setObjectName("MutedLabel")
         self.tb_position_combo = FluentComboBox()
         self.tb_position_combo.setMinimumWidth(200)
-        self.tb_position_combo.addItem("Left Side", "left")
-        self.tb_position_combo.addItem("Right Side (Near Tray)", "right")
+        self.tb_position_combo.addItem("", "left")
+        self.tb_position_combo.addItem("", "right")
         self.tb_position_combo.currentIndexChanged.connect(self._on_taskbar_widget_option_changed)
-        pos_row.addWidget(pos_lbl, 1)
+        pos_row.addWidget(self.tb_pos_lbl, 1)
         pos_row.addWidget(self.tb_position_combo)
         tb_adv.addLayout(pos_row)
 
-        # Horizontal Offset slider
         off_row = QHBoxLayout()
-        off_lbl = QLabel("Horizontal Offset")
-        off_lbl.setObjectName("MutedLabel")
+        self.tb_off_lbl = QLabel()
+        self.tb_off_lbl.setObjectName("MutedLabel")
         self.tb_offset_val = QLabel(f"{self.cfg.spotify_widget_offset_x} px")
         self.tb_offset_val.setObjectName("MutedLabel")
         self.tb_offset_val.setMinimumWidth(52)
@@ -1784,15 +1818,14 @@ class StreamVaultApp(FluentWindow):
         self.tb_offset_slider.setRange(0, 400)
         self.tb_offset_slider.setValue(self.cfg.spotify_widget_offset_x)
         self.tb_offset_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
-        off_row.addWidget(off_lbl, 1)
+        off_row.addWidget(self.tb_off_lbl, 1)
         off_row.addWidget(self.tb_offset_slider, 1)
         off_row.addWidget(self.tb_offset_val)
         tb_adv.addLayout(off_row)
 
-        # Widget Width slider
         wid_row = QHBoxLayout()
-        wid_lbl = QLabel("Widget Width")
-        wid_lbl.setObjectName("MutedLabel")
+        self.tb_wid_lbl = QLabel()
+        self.tb_wid_lbl.setObjectName("MutedLabel")
         self.tb_width_val = QLabel(f"{self.cfg.spotify_widget_width} px")
         self.tb_width_val.setObjectName("MutedLabel")
         self.tb_width_val.setMinimumWidth(52)
@@ -1801,15 +1834,14 @@ class StreamVaultApp(FluentWindow):
         self.tb_width_slider.setRange(220, 520)
         self.tb_width_slider.setValue(self.cfg.spotify_widget_width)
         self.tb_width_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
-        wid_row.addWidget(wid_lbl, 1)
+        wid_row.addWidget(self.tb_wid_lbl, 1)
         wid_row.addWidget(self.tb_width_slider, 1)
         wid_row.addWidget(self.tb_width_val)
         tb_adv.addLayout(wid_row)
 
-        # Text Size slider
         fnt_row = QHBoxLayout()
-        fnt_lbl = QLabel("Text Size")
-        fnt_lbl.setObjectName("MutedLabel")
+        self.tb_fnt_lbl = QLabel()
+        self.tb_fnt_lbl.setObjectName("MutedLabel")
         self.tb_font_val = QLabel(f"{self.cfg.spotify_widget_font_size} pt")
         self.tb_font_val.setObjectName("MutedLabel")
         self.tb_font_val.setMinimumWidth(52)
@@ -1818,15 +1850,14 @@ class StreamVaultApp(FluentWindow):
         self.tb_font_slider.setRange(8, 14)
         self.tb_font_slider.setValue(self.cfg.spotify_widget_font_size)
         self.tb_font_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
-        fnt_row.addWidget(fnt_lbl, 1)
+        fnt_row.addWidget(self.tb_fnt_lbl, 1)
         fnt_row.addWidget(self.tb_font_slider, 1)
         fnt_row.addWidget(self.tb_font_val)
         tb_adv.addLayout(fnt_row)
 
-        # Opacity slider
         opa_row = QHBoxLayout()
-        opa_lbl = QLabel("Background Opacity")
-        opa_lbl.setObjectName("MutedLabel")
+        self.tb_opa_lbl = QLabel()
+        self.tb_opa_lbl.setObjectName("MutedLabel")
         self.tb_opacity_val = QLabel(f"{self.cfg.spotify_widget_opacity}%")
         self.tb_opacity_val.setObjectName("MutedLabel")
         self.tb_opacity_val.setMinimumWidth(52)
@@ -1835,34 +1866,28 @@ class StreamVaultApp(FluentWindow):
         self.tb_opacity_slider.setRange(40, 100)
         self.tb_opacity_slider.setValue(self.cfg.spotify_widget_opacity)
         self.tb_opacity_slider.valueChanged.connect(self._on_taskbar_widget_option_changed)
-        opa_row.addWidget(opa_lbl, 1)
+        opa_row.addWidget(self.tb_opa_lbl, 1)
         opa_row.addWidget(self.tb_opacity_slider, 1)
         opa_row.addWidget(self.tb_opacity_val)
         tb_adv.addLayout(opa_row)
 
-        # Toggle grid for visual elements
         tb_toggles_grid = QGridLayout()
         tb_toggles_grid.setHorizontalSpacing(24)
         tb_toggles_grid.setVerticalSpacing(8)
 
-        self.tb_chk_thumb = FluentCheckBox("Show album thumbnail")
-        self.tb_chk_thumb.setChecked(self.cfg.spotify_widget_show_thumb)
+        self.tb_chk_thumb = FluentCheckBox("", checked=self.cfg.spotify_widget_show_thumb)
         self.tb_chk_thumb.toggled.connect(self._on_taskbar_widget_option_changed)
 
-        self.tb_chk_controls = FluentCheckBox("Show playback controls")
-        self.tb_chk_controls.setChecked(self.cfg.spotify_widget_show_controls)
+        self.tb_chk_controls = FluentCheckBox("", checked=self.cfg.spotify_widget_show_controls)
         self.tb_chk_controls.toggled.connect(self._on_taskbar_widget_option_changed)
 
-        self.tb_chk_artist = FluentCheckBox("Show artist name")
-        self.tb_chk_artist.setChecked(self.cfg.spotify_widget_show_artist)
+        self.tb_chk_artist = FluentCheckBox("", checked=self.cfg.spotify_widget_show_artist)
         self.tb_chk_artist.toggled.connect(self._on_taskbar_widget_option_changed)
 
-        self.tb_chk_progress = FluentCheckBox("Show progress bar")
-        self.tb_chk_progress.setChecked(self.cfg.spotify_widget_show_progress)
+        self.tb_chk_progress = FluentCheckBox("", checked=self.cfg.spotify_widget_show_progress)
         self.tb_chk_progress.toggled.connect(self._on_taskbar_widget_option_changed)
 
-        self.tb_chk_autohide = FluentCheckBox("Auto-hide when Spotify is closed")
-        self.tb_chk_autohide.setChecked(self.cfg.spotify_widget_auto_hide)
+        self.tb_chk_autohide = FluentCheckBox("", checked=self.cfg.spotify_widget_auto_hide)
         self.tb_chk_autohide.toggled.connect(self._on_taskbar_widget_option_changed)
 
         tb_toggles_grid.addWidget(self.tb_chk_thumb, 0, 0)
@@ -1943,15 +1968,6 @@ class StreamVaultApp(FluentWindow):
         comp_lay.addLayout(btn_row)
         layout.addWidget(comp_card)
 
-        about_card = FluentCard(alt=True)
-        about_lay = QHBoxLayout(about_card)
-        about_lay.setContentsMargins(18, 14, 18, 14)
-        about_lay.addWidget(FluentIconLabel("info", size=18, muted=True))
-        self.about_lbl = QLabel()
-        self.about_lbl.setObjectName("MutedLabel")
-        about_lay.addWidget(self.about_lbl, 1)
-        layout.addWidget(about_card)
-
         layout.addStretch(1)
         return self._wrap_scroll(page)
 
@@ -2029,6 +2045,7 @@ class StreamVaultApp(FluentWindow):
 
         self.hist_title_lbl.setText(self._t("hist_title"))
         self.hist_sub_lbl.setText(self._t("hist_subtitle"))
+        self.btn_open_log_file.setText(self._t("hist_open_log"))
         self.btn_clear_history.setText(self._t("btn_clear"))
         self.btn_open_downloads.setText(self._t("btn_open_downloads"))
         self.history_empty_title.setText(self._t("hist_empty_title"))
@@ -2036,6 +2053,8 @@ class StreamVaultApp(FluentWindow):
         for _, btn_folder, btn_open in self._history_entries:
             btn_folder.setText(self._t("btn_folder"))
             btn_open.setText(self._t("btn_open_file"))
+
+        self.pl_filter_input.setPlaceholderText(self._t("ad_filter_placeholder"))
 
         self.set_title_lbl.setText(self._t("set_title"))
         self.set_sub_lbl.setText(self._t("set_subtitle"))
@@ -2045,10 +2064,26 @@ class StreamVaultApp(FluentWindow):
         self.set_lang_sub.setText(self._t("set_lang_sub"))
         self.set_strict_title.setText(self._t("set_search_style_title"))
         self.set_strict_sub.setText(self._t("set_search_style_sub"))
+        self.set_spotify_video_title.setText(self._t("set_spotify_video_title"))
+        self.set_spotify_video_sub.setText(self._t("set_spotify_video_sub"))
         self.set_autodetect_title.setText(self._t("set_autodetect_title"))
         self.set_autodetect_sub.setText(self._t("set_autodetect_sub"))
+        self.set_startup_title.setText(self._t("set_startup_title"))
+        self.set_startup_sub.setText(self._t("set_startup_sub"))
         self.set_taskbar_widget_title.setText(self._t("set_taskbar_widget_title"))
         self.set_taskbar_widget_sub.setText(self._t("set_taskbar_widget_sub"))
+        self.tb_pos_lbl.setText(self._t("tb_position"))
+        self.tb_position_combo.setItemText(0, self._t("tb_pos_left"))
+        self.tb_position_combo.setItemText(1, self._t("tb_pos_right"))
+        self.tb_off_lbl.setText(self._t("tb_offset"))
+        self.tb_wid_lbl.setText(self._t("tb_width"))
+        self.tb_fnt_lbl.setText(self._t("tb_text_size"))
+        self.tb_opa_lbl.setText(self._t("tb_opacity"))
+        self.tb_chk_thumb.setText(self._t("tb_show_thumb"))
+        self.tb_chk_controls.setText(self._t("tb_show_controls"))
+        self.tb_chk_artist.setText(self._t("tb_show_artist"))
+        self.tb_chk_progress.setText(self._t("tb_show_progress"))
+        self.tb_chk_autohide.setText(self._t("tb_auto_hide"))
         self.lbl_search_style.setText(self._t("lbl_search_style"))
         self.dl_search_style_combo.setItemText(0, self._t("style_simple"))
         self.dl_search_style_combo.setItemText(1, self._t("style_strict"))
@@ -2060,9 +2095,13 @@ class StreamVaultApp(FluentWindow):
         self.yt_title_lbl.setText(self._t("set_yt_title"))
         self.cfg_title_lbl.setText(self._t("set_cfg_title"))
         self.btn_repair.setText(self._t("btn_repair"))
-        self.about_lbl.setText(self._t("about_text", app=APP_NAME, ver=APP_VERSION))
-        if getattr(self, "_tray_icon", None) is not None and hasattr(self, "_tray_quit_action"):
-            self._tray_quit_action.setText(self._t("close_dlg_quit"))
+        if getattr(self, "_tray_icon", None) is not None:
+            if hasattr(self, "_tray_open_action"):
+                self._tray_open_action.setText(self._t("tray_open"))
+            if hasattr(self, "_tray_quit_action"):
+                self._tray_quit_action.setText(self._t("close_dlg_quit"))
+        if self._taskbar_widget is not None:
+            self._taskbar_widget.set_language(self._active_lang())
         self._refresh_dep_status()
 
     def _refresh_dep_status(self) -> None:
@@ -2082,6 +2121,7 @@ class StreamVaultApp(FluentWindow):
         tier_idx = self.settings_tier_control.findData(self.cfg.download_settings_tier)
         self.settings_tier_control.setCurrentIndex(max(0, tier_idx))
         self.tog_auto_detect.setChecked(self.cfg.auto_detect_enabled)
+        self.tog_startup.setChecked(self.cfg.run_at_startup or is_startup_enabled())
         self.tog_spotify_video.setChecked(self.cfg.spotify_prefer_video)
         t_idx = self.theme_combo.findData(self.cfg.theme)
         self.theme_combo.setCurrentIndex(max(0, t_idx))
@@ -2227,8 +2267,8 @@ class StreamVaultApp(FluentWindow):
 
     def _sync_settings_tier_visibility(self) -> None:
         is_adv = str(self.settings_tier_control.currentData() or "default") == "advanced"
-        self.advanced_settings_container.setVisible(is_adv)
-        self.default_preset_hint.setVisible(not is_adv)
+        animate_fade_visibility(self.advanced_settings_container, is_adv, duration_ms=170)
+        animate_fade_visibility(self.default_preset_hint, not is_adv, duration_ms=170)
 
     def _on_auto_detect_toggled(self, checked: bool) -> None:
         if getattr(self, "_loading", False):
@@ -2239,6 +2279,21 @@ class StreamVaultApp(FluentWindow):
             self._auto_detect_timer.start()
         else:
             self._auto_detect_timer.stop()
+
+    def _on_startup_toggled(self, checked: bool) -> None:
+        if getattr(self, "_loading", False):
+            return
+        ok, msg = set_startup_enabled(bool(checked))
+        if ok:
+            self.cfg.run_at_startup = bool(checked)
+            self.cfg.save()
+            self._append_log("INFO", "SYSTEM", msg)
+        else:
+            self.tog_startup.blockSignals(True)
+            self.tog_startup.setChecked(not bool(checked))
+            self.tog_startup.blockSignals(False)
+            self._append_log("WARN", "SYSTEM", msg)
+            self.info_bar.showMessage(msg, severity="warning")
 
     def _on_spotify_video_toggled(self, checked: bool) -> None:
         if getattr(self, "_loading", False):
@@ -2264,14 +2319,18 @@ class StreamVaultApp(FluentWindow):
 
     def _sync_taskbar_widget_state(self, enabled: bool) -> None:
         if hasattr(self, "tb_widget_adv_container"):
-            self.tb_widget_adv_container.setVisible(bool(enabled))
+            animate_fade_visibility(self.tb_widget_adv_container, bool(enabled), duration_ms=170)
         if enabled:
             if self._taskbar_widget is None:
-                self._taskbar_widget = SpotifyTaskbarWidget(theme=self.theme_mode)
+                self._taskbar_widget = SpotifyTaskbarWidget(
+                    theme=self.theme_mode,
+                    lang=self._active_lang(),
+                )
                 self._taskbar_widget.disable_requested.connect(self._on_taskbar_widget_disable_requested)
                 self._taskbar_widget.open_app_requested.connect(self._restore_from_tray)
             else:
                 self._taskbar_widget.set_theme(self.theme_mode)
+                self._taskbar_widget.set_language(self._active_lang())
             self._apply_taskbar_widget_options()
             self._taskbar_widget.start()
         elif self._taskbar_widget is not None:
@@ -2480,8 +2539,18 @@ class StreamVaultApp(FluentWindow):
                 self.pl_list_layout.removeWidget(row_w)
                 row_w.deleteLater()
         self._playlist_checks.clear()
-        self.playlist_panel.setVisible(False)
+        self._playlist_rows.clear()
+        self.pl_filter_input.blockSignals(True)
+        self.pl_filter_input.clear()
+        self.pl_filter_input.blockSignals(False)
+        self.pl_filter_input.setVisible(False)
+        animate_fade_visibility(self.playlist_panel, False, duration_ms=140)
         self._update_playlist_count_badge()
+
+    def _filter_playlist_items(self, query: str) -> None:
+        q = (query or "").strip().lower()
+        for row_w, hay in self._playlist_rows:
+            row_w.setVisible((not q) or (q in hay))
 
     def _populate_playlist_panel(self, entries: list[PlaylistEntry]) -> None:
         self._clear_playlist_panel()
@@ -2509,8 +2578,10 @@ class StreamVaultApp(FluentWindow):
 
             self.pl_list_layout.insertWidget(self.pl_list_layout.count() - 1, row_w)
             self._playlist_checks.append((entry.index, cb))
+            self._playlist_rows.append((row_w, label.lower()))
 
-        self.playlist_panel.setVisible(True)
+        self.pl_filter_input.setVisible(len(entries) > 5)
+        animate_fade_visibility(self.playlist_panel, True, duration_ms=180)
         self._update_playlist_count_badge()
 
     def _set_all_playlist_items(self, checked: bool) -> None:
@@ -2585,6 +2656,8 @@ class StreamVaultApp(FluentWindow):
 
         meta_parts: list[str] = []
         if preview.is_playlist:
+            if getattr(preview, "collection_kind", "") == "artist":
+                meta_parts.append(self._t("ad_type_artist"))
             meta_parts.append(self._t("items_count", n=preview.item_count))
         dur = _format_duration(preview.duration_sec)
         if dur:
@@ -2601,15 +2674,25 @@ class StreamVaultApp(FluentWindow):
             self.thumb_label.setPixmap(_rounded_pixmap(pix, 120, 68, 6.0))
         else:
             self.thumb_label.setPixmap(QPixmap())
-            self.thumb_label.setText("Audio" if preview.source in ("spotify", "soundcloud") else "Video")
+            self.thumb_label.setText(
+                self._t("thumb_audio") if preview.source in ("spotify", "soundcloud") else self._t("thumb_video")
+            )
 
         if preview.is_playlist and preview.entries:
             self._populate_playlist_panel(preview.entries)
+            kind_label = getattr(preview, "collection_kind", "") or "playlist"
             self._append_log(
                 "SUCCESS",
                 "NETWORK",
-                f"Detected {preview.source} playlist '{preview.title}' ({len(preview.entries)} items).",
+                f"Detected {preview.source} {kind_label} '{preview.title}' ({len(preview.entries)} items).",
             )
+            log_path = getattr(preview, "catalog_log_path", "")
+            if log_path:
+                self._append_log("INFO", "NETWORK", f"Artist song catalog saved to: {log_path}")
+                self.info_bar.showMessage(
+                    self._t("artist_log_saved", artist=preview.title, n=len(preview.entries)),
+                    severity="info",
+                )
         else:
             self._clear_playlist_panel()
             self._append_log("SUCCESS", "NETWORK", f"Detected {preview.source} media: {preview.title}")
@@ -2732,7 +2815,7 @@ class StreamVaultApp(FluentWindow):
             self._start_download()
         else:
             self.info_bar.showMessage(
-                "Selection applied. Wait for the current download to finish, then click Download.",
+                self._t("err_wait_download"),
                 severity="warning",
             )
 
@@ -2968,7 +3051,7 @@ class StreamVaultApp(FluentWindow):
             self.info_bar.showMessage(self._t("log_copied"), severity="info")
 
     def _export_logs(self) -> None:
-        default_name = f"streamvault-log-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
+        default_name = f"spotube-log-{datetime.now().strftime('%Y%m%d-%H%M%S')}.log"
         target, _ = QFileDialog.getSaveFileName(
             self,
             self._t("log_export"),
@@ -2986,7 +3069,32 @@ class StreamVaultApp(FluentWindow):
         self.log_box.clear()
         self._update_log_stats_badge()
 
-    def _add_history_item(self, filepath: Path) -> None:
+    def _load_persisted_history(self) -> None:
+        records = load_download_history(limit=200)
+        if not records:
+            return
+        # Reverse so oldest is inserted first and newest ends up at index 0
+        for rec in reversed(records):
+            fp = str(rec.get("file_path") or "").strip()
+            if not fp:
+                continue
+            ts_raw = str(rec.get("timestamp") or "")
+            ts_display = ts_raw.replace("T", " ")[:16] if ts_raw else ""
+            self._add_history_item(Path(fp), timestamp_str=ts_display, animate=False)
+
+    def _open_download_log_file(self) -> None:
+        log_path = get_download_log_path()
+        if not log_path.exists():
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("", encoding="utf-8")
+        open_path_in_os(log_path)
+
+    def _add_history_item(
+        self,
+        filepath: Path,
+        timestamp_str: str = "",
+        animate: bool = True,
+    ) -> None:
         self.history_empty_card.setVisible(False)
         self.btn_clear_history.setVisible(True)
 
@@ -3006,8 +3114,8 @@ class StreamVaultApp(FluentWindow):
         info.setSpacing(2)
         name_lbl = QLabel(filepath.name)
         name_lbl.setObjectName("SectionTitle")
-        size_str = _format_file_size(filepath)
-        ts = datetime.now().strftime("%H:%M")
+        size_str = _format_file_size(filepath) if filepath.exists() else ""
+        ts = timestamp_str or datetime.now().strftime("%Y-%m-%d %H:%M")
         meta = f"{filepath.parent}" + (f" · {size_str}" if size_str else "") + f" · {ts}"
         path_lbl = QLabel(meta)
         path_lbl.setObjectName("MutedLabel")
@@ -3024,7 +3132,8 @@ class StreamVaultApp(FluentWindow):
 
         self.history_container.insertWidget(0, card)
         self._history_entries.append((card, btn_folder, btn_open))
-        self._animate_card_entrance(card)
+        if animate:
+            self._animate_card_entrance(card)
 
     def _animate_card_entrance(self, card: QWidget) -> None:
         effect = QGraphicsOpacityEffect(card)
@@ -3060,6 +3169,7 @@ class StreamVaultApp(FluentWindow):
             self.history_container.removeWidget(card)
             card.deleteLater()
         self._history_entries.clear()
+        clear_download_history()
         self.btn_clear_history.setVisible(False)
         self.history_empty_card.setVisible(True)
 
@@ -3080,7 +3190,7 @@ class StreamVaultApp(FluentWindow):
                 self._tray_icon.show()
                 self._tray_icon.showMessage(
                     APP_NAME,
-                    f"{APP_NAME} is running in the system tray.",
+                    self._t("tray_minimized", app=APP_NAME),
                     QSystemTrayIcon.Information,
                     2500,
                 )
@@ -3143,13 +3253,13 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
     cfg = AppConfig.load()
 
-    main_holder: list[StreamVaultApp] = []
+    main_holder: list[SpotubeApp] = []
 
     def _launch_main() -> None:
         if main_holder:
             return
         try:
-            win = StreamVaultApp()
+            win = SpotubeApp()
             main_holder.append(win)
             win.show()
         except Exception:
