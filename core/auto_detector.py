@@ -18,11 +18,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 SPOTIFY_URL_RE = re.compile(
-    r"https?://(?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/]+/)?(track|album|playlist|artist)/([A-Za-z0-9]+)(?:\?[^\s\"'<>]*)?",
+    r"https?://(?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/]+/)?(track|album|playlist|artist|episode|show)/([A-Za-z0-9]+)(?:\?[^\s\"'<>]*)?",
     re.IGNORECASE,
 )
 SPOTIFY_URI_RE = re.compile(
-    r"spotify:(track|album|playlist|artist):([A-Za-z0-9]{22})",
+    r"spotify:(track|album|playlist|artist|episode|show):([A-Za-z0-9]{22})",
     re.IGNORECASE,
 )
 YOUTUBE_URL_RE = re.compile(
@@ -161,20 +161,6 @@ def extract_media_url(text: str) -> tuple[str, str] | None:
     if sp_match:
         kind = sp_match.group(1).lower()
         item_id = sp_match.group(2)
-        if kind == "track":
-            try:
-                parsed = urlparse(sp_match.group(0))
-                qs = parse_qs(parsed.query)
-                for key in ("context", "uri"):
-                    for val in qs.get(key, []):
-                        ctx_m = SPOTIFY_URI_RE.search(unquote(val))
-                        if ctx_m and ctx_m.group(1).lower() in ("playlist", "album"):
-                            return (
-                                f"https://open.spotify.com/{ctx_m.group(1).lower()}/{ctx_m.group(2)}",
-                                "spotify",
-                            )
-            except Exception:
-                pass
         return f"https://open.spotify.com/{kind}/{item_id}", "spotify"
 
     sp_uri = SPOTIFY_URI_RE.search(raw)
@@ -183,7 +169,7 @@ def extract_media_url(text: str) -> tuple[str, str] | None:
         item_id = sp_uri.group(2)
         return f"https://open.spotify.com/{kind}/{item_id}", "spotify"
 
-    rel_sp = re.search(r"/(playlist|album|track|artist)/([A-Za-z0-9]{22})\b", raw, re.IGNORECASE)
+    rel_sp = re.search(r"/(playlist|album|track|artist|episode|show)/([A-Za-z0-9]{22})\b", raw, re.IGNORECASE)
     if rel_sp and ("spotify" in raw.lower() or raw.startswith("/")):
         kind = rel_sp.group(1).lower()
         item_id = rel_sp.group(2)
@@ -303,7 +289,7 @@ using System.Windows.Automation;
 public static class SpotubeUiaScanner
 {
     private static readonly Regex MediaRegex = new Regex(
-        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:track|album|playlist|artist)/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?|spotify:(?:track|album|playlist|artist):[A-Za-z0-9]{22}|(?:www\.|m\.|music\.)?youtube(?:-nocookie)?\.com/(?:watch\?[^\s""'<>]+|playlist\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|embed/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?|(?:www\.)?bing\.com/videos/[^\s""'<>]+|(?:www\.|m\.)?soundcloud\.com/(?!discover\b|stream\b|charts\b|upload\b|search\b|settings\b|notifications\b|messages\b|you\b|people\b|pro\b|pages\b|terms-of-use\b|privacy\b)[A-Za-z0-9_-]+/(?:sets/)?[A-Za-z0-9_.-]+(?:\?[^\s""'<>]+)?|on\.soundcloud\.com/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?)",
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:track|album|playlist|artist|episode|show)/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?|spotify:(?:track|album|playlist|artist|episode|show):[A-Za-z0-9]{22}|(?:www\.|m\.|music\.)?youtube(?:-nocookie)?\.com/(?:watch\?[^\s""'<>]+|playlist\?[^\s""'<>]+|shorts/[A-Za-z0-9_-]+|live/[A-Za-z0-9_-]+|embed/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?)|youtu\.be/[A-Za-z0-9_-]+(?:\?[^\s""'<>]+)?|(?:www\.)?bing\.com/videos/[^\s""'<>]+|(?:www\.|m\.)?soundcloud\.com/(?!discover\b|stream\b|charts\b|upload\b|search\b|settings\b|notifications\b|messages\b|you\b|people\b|pro\b|pages\b|terms-of-use\b|privacy\b)[A-Za-z0-9_-]+/(?:sets/)?[A-Za-z0-9_.-]+(?:\?[^\s""'<>]+)?|on\.soundcloud\.com/[A-Za-z0-9]+(?:\?[^\s""'<>]+)?)",
         RegexOptions.Compiled
     );
 
@@ -328,7 +314,15 @@ public static class SpotubeUiaScanner
     );
 
     private static readonly Regex SpotifyPlOrAlbumRegex = new Regex(
-        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:playlist|album|artist)/[A-Za-z0-9]+|spotify:(?:playlist|album|artist):[A-Za-z0-9]{22}|/(?:playlist|album|artist)/[A-Za-z0-9]{22})",
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:user/[^/\s""'<>]+/)?(?:playlist|album|artist|show|episode)/[A-Za-z0-9]+|spotify:(?:playlist|album|artist|show|episode):[A-Za-z0-9]{22}|/(?:playlist|album|artist|show|episode)/[A-Za-z0-9]{22})",
+        RegexOptions.Compiled
+    );
+    private static readonly Regex SpotifyArtistOnlyRegex = new Regex(
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?artist/[A-Za-z0-9]+|spotify:artist:[A-Za-z0-9]{22}|/artist/[A-Za-z0-9]{22})",
+        RegexOptions.Compiled
+    );
+    private static readonly Regex SpotifyPodcastRegex = new Regex(
+        @"(?i)((?:open|xpui\.app)\.spotify\.com/(?:intl-[a-z-]+/)?(?:episode|show)/[A-Za-z0-9]+|spotify:(?:episode|show):[A-Za-z0-9]{22}|/(?:episode|show)/[A-Za-z0-9]{22})",
         RegexOptions.Compiled
     );
 
@@ -477,6 +471,13 @@ public static class SpotubeUiaScanner
             catch { }
         }
 
+        // Exclude playlists discovered only in docFallback links (e.g. sidebars);
+        // only detect a playlist when the browser address bar actually is that playlist.
+        if (string.IsNullOrEmpty(addressHit) && !string.IsNullOrEmpty(docFallback) &&
+            docFallback.IndexOf("/playlist/", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            docFallback = "";
+        }
         string chosen = !string.IsNullOrEmpty(addressHit) ? addressHit : docFallback;
         if (!string.IsNullOrEmpty(chosen) &&
             chosen.IndexOf("bing.com/videos/", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -485,16 +486,6 @@ public static class SpotubeUiaScanner
             if (!string.IsNullOrEmpty(ytFromOverlay))
             {
                 return ytFromOverlay;
-            }
-        }
-        if (!string.IsNullOrEmpty(chosen) &&
-            chosen.IndexOf("open.spotify.com/track/", StringComparison.OrdinalIgnoreCase) >= 0 &&
-            chosen.IndexOf("context=", StringComparison.OrdinalIgnoreCase) < 0)
-        {
-            string ctxPl = FindWebPlayingFromPlaylist(root);
-            if (!string.IsNullOrEmpty(ctxPl))
-            {
-                return ctxPl;
             }
         }
         return chosen;
@@ -681,6 +672,15 @@ public static class SpotubeUiaScanner
                 continue;
             }
 
+            // Skip sidebar / library / navigation containers so ambient playlists never trigger auto-detect
+            string nmLow = nm.Trim().ToLowerInvariant();
+            string aidLow = aid.Trim().ToLowerInvariant();
+            if (nmLow == "your library" || nmLow == "library" || nmLow == "main navigation" ||
+                aidLow.Contains("library") || aidLow.Contains("sidebar") || aidLow.Contains("left-nav"))
+            {
+                continue;
+            }
+
             if (ct == ControlType.Document && !string.IsNullOrEmpty(nm) &&
                 !nm.Equals("Spotify", StringComparison.OrdinalIgnoreCase))
             {
@@ -694,10 +694,26 @@ public static class SpotubeUiaScanner
                 string field = fields[f];
                 if (string.IsNullOrEmpty(field)) continue;
 
-                Match mp = SpotifyPlaylistOnlyRegex.Match(field);
-                if (mp.Success)
+                // Prefer explicit active artist or podcast URIs
+                Match mart = SpotifyArtistOnlyRegex.Match(field);
+                if (mart.Success)
                 {
-                    return "URI:" + mp.Groups[1].Value;
+                    return "URI:" + mart.Groups[1].Value;
+                }
+                Match mpod = SpotifyPodcastRegex.Match(field);
+                if (mpod.Success)
+                {
+                    return "URI:" + mpod.Groups[1].Value;
+                }
+                // Only treat a playlist URI as active if it appears directly on a Document/Value (route),
+                // never from background sidebar/feed hyperlinks.
+                if (ct == ControlType.Document && f == 0)
+                {
+                    Match mp = SpotifyPlaylistOnlyRegex.Match(field);
+                    if (mp.Success)
+                    {
+                        return "URI:" + mp.Groups[1].Value;
+                    }
                 }
                 if (string.IsNullOrEmpty(albumFallback))
                 {
@@ -719,20 +735,15 @@ public static class SpotubeUiaScanner
 
             if (!string.IsNullOrEmpty(nm))
             {
-                string low = nm.Trim().ToLowerInvariant();
-                if (low.StartsWith("playing from "))
+                string low = nmLow;
+                if (low == "artist" && string.IsNullOrEmpty(viewKind))
                 {
-                    if (low.Contains("playlist")) viewKind = "playlist";
-                    else if (low.Contains("album") && string.IsNullOrEmpty(viewKind)) viewKind = "album";
-                    string h = CleanHint(nm.Substring(13));
-                    if (!string.IsNullOrEmpty(h) && hints.Count < 8 && !hints.Contains(h))
-                    {
-                        hints.Add(h);
-                    }
+                    viewKind = "artist";
+                    CollectSiblingHeadings(cur.El, walker, hints);
                 }
-                else if (low == "playlist" || low == "public playlist" || low == "private playlist" || low == "collaborative playlist")
+                else if ((low == "podcast" || low == "episode") && string.IsNullOrEmpty(viewKind))
                 {
-                    viewKind = "playlist";
+                    viewKind = "podcast";
                     CollectSiblingHeadings(cur.El, walker, hints);
                 }
                 else if ((low == "album" || low == "ep" || low == "single") && string.IsNullOrEmpty(viewKind))
@@ -1481,7 +1492,10 @@ def detect_from_browser_and_apps() -> DetectedLink | None:
             elif not uri_raw.startswith(("http://", "https://", "spotify:")):
                 uri_raw = "https://" + uri_raw
             extracted = extract_media_url(uri_raw)
-            if extracted and "/playlist/" in extracted[0]:
+            if extracted and any(
+                seg in extracted[0]
+                for seg in ("/artist/", "/episode/", "/show/", "/playlist/", "/album/", "/track/")
+            ):
                 return DetectedLink(
                     url=extracted[0],
                     source="spotify",
@@ -1515,27 +1529,9 @@ def detect_from_browser_and_apps() -> DetectedLink | None:
                         if ext_trk and "/track/" in ext_trk[0]:
                             track_url = ext_trk[0]
 
-        rechecked_pl = _recheck_song_in_spotify_playlists(
-            sp_title, track_url, ui_hints, view_kind=view_kind
-        )
-        if rechecked_pl:
-            return DetectedLink(
-                url=rechecked_pl,
-                source="spotify",
-                origin="Spotify App",
-                dedupe_key=f"spotify_app:{rechecked_pl}",
-            )
-
-        gui_url = _read_spotify_guistate_change()
-        if gui_url and (view_kind != "playlist" or "/playlist/" in gui_url):
-            return DetectedLink(
-                url=gui_url,
-                source="spotify",
-                origin="Spotify App",
-                dedupe_key=f"spotify_app:{gui_url}",
-            )
-
-        if album_url and view_kind != "playlist":
+        # Intentionally skip passive local playlist rechecking and guistate scraping
+        # so playlists are excluded until the user explicitly opens one.
+        if album_url and view_kind == "album":
             return DetectedLink(
                 url=album_url,
                 source="spotify",
