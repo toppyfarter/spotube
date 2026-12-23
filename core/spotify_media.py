@@ -99,12 +99,28 @@ def split_artist_credits(raw: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def open_spotify_artist(artist_name: str, artist_url: str = "") -> bool:
-    """Open a specific artist's page inside the Spotify desktop app (with web fallback)."""
+def open_spotify_artist(
+    artist_name: str, artist_url: str = "", track_title: str = ""
+) -> bool:
+    """Open a specific artist's profile page inside the Spotify desktop app (with web fallback)."""
     target_uri = ""
     fallback_url = ""
     raw_url = (artist_url or "").strip()
     m = re.search(r"(?:spotify:artist:|/artist/)([A-Za-z0-9]{22})", raw_url)
+    if not m and artist_name and artist_name.strip().lower() not in ("spotify", ""):
+        try:
+            from core.spotify_resolver import resolve_artist_profile_url
+
+            resolved_url = resolve_artist_profile_url(
+                artist_name.strip(), track_hint=(track_title or "").strip()
+            )
+            if resolved_url:
+                m = re.search(
+                    r"(?:spotify:artist:|/artist/)([A-Za-z0-9]{22})", resolved_url
+                )
+        except Exception:
+            pass
+
     if m:
         aid = m.group(1)
         target_uri = f"spotify:artist:{aid}"
