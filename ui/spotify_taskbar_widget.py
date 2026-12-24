@@ -41,23 +41,52 @@ SPOTIFY_GREEN = "#1DB954"
 def _open_spotify_track(
     title: str, artist: str = "", track_url: str = "", album: str = ""
 ) -> bool:
-    """Open the currently playing track's Single/Album page inside Spotify desktop."""
+    """Open the currently playing track's direct Playlist, Single/Album, or Track page in Spotify."""
     clean_title = (title or "").strip()
+    clean_artist = (artist or "").strip()
     if not clean_title or clean_title.lower() == "spotify":
         return False
 
     raw_url = (track_url or "").strip()
+    pl_m = re.search(r"(?:spotify:playlist:|/playlist/)([A-Za-z0-9]{22})", raw_url)
     m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", raw_url)
     album_m = re.search(r"(?:spotify:album:|/album/)([A-Za-z0-9]{22})", raw_url)
 
-    # Resolve on demand if background metadata fetch hasn't populated track_url yet
-    if not m and not album_m:
+    # Prefer the user's direct Spotify playlist containing this track if available
+    if not pl_m:
+        try:
+            from core.auto_detector import _recheck_song_in_spotify_playlists
+
+            sp_hint = f"{clean_artist} - {clean_title}" if clean_artist else clean_title
+            hints = [album] if (album or "").strip() else []
+            matched_pl = _recheck_song_in_spotify_playlists(
+                sp_hint,
+                f"https://open.spotify.com/track/{m.group(1)}" if m else raw_url or None,
+                hints,
+                view_kind="playlist",
+            )
+            if matched_pl:
+                found_pl = re.search(
+                    r"(?:spotify:playlist:|/playlist/)([A-Za-z0-9]{22})", matched_pl
+                )
+                found_alb = re.search(
+                    r"(?:spotify:album:|/album/)([A-Za-z0-9]{22})", matched_pl
+                )
+                if found_pl:
+                    pl_m = found_pl
+                elif found_alb and not album_m:
+                    album_m = found_alb
+        except Exception:
+            pass
+
+    # Resolve track/album on demand if background metadata fetch hasn't populated track_url yet
+    if not pl_m and not m and not album_m:
         try:
             from core.spotify_resolver import resolve_artist_credits
 
             _, _, resolved_url = resolve_artist_credits(
                 clean_title,
-                (artist or "").strip(),
+                clean_artist,
                 album_hint=(album or "").strip(),
             )
             if resolved_url:
@@ -67,7 +96,7 @@ def _open_spotify_track(
         except Exception:
             pass
 
-    if not album_m and m:
+    if not pl_m and not album_m and m:
         try:
             from core.spotify_resolver import resolve_track_album_url
 
@@ -81,7 +110,11 @@ def _open_spotify_track(
         except Exception:
             pass
 
-    if album_m:
+    if pl_m:
+        pid = pl_m.group(1)
+        target_uri = f"spotify:playlist:{pid}"
+        fallback_url = f"https://open.spotify.com/playlist/{pid}"
+    elif album_m:
         aid = album_m.group(1)
         target_uri = f"spotify:album:{aid}"
         fallback_url = f"https://open.spotify.com/album/{aid}"
@@ -90,10 +123,8 @@ def _open_spotify_track(
         target_uri = f"spotify:track:{tid}"
         fallback_url = f"https://open.spotify.com/track/{tid}"
     else:
-        query = f"{clean_title} {(artist or '').strip()}".strip()
-        encoded = quote(query)
-        target_uri = f"spotify:search:{encoded}"
-        fallback_url = f"https://open.spotify.com/search/{encoded}"
+        # Read-only for tracks without a resolved direct Spotify URI (never fall back to search)
+        return False
 
     if sys.platform == "win32":
         try:
@@ -319,6 +350,7 @@ class _TrackInfoWidget(QWidget):
         self._title = "Spotify"
         self._artists: tuple[str, ...] = ()
         self._artist_urls: dict[str, str] = {}
+        self._track_url = ""
         self._fallback_artist_label = "Not playing"
         self._theme: ThemeMode = "dark"
         self._font_size = 10
@@ -333,7 +365,7 @@ class _TrackInfoWidget(QWidget):
         self._is_hovering = False
 
         self.setMouseTracking(True)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.ArrowCursor)
         self.setMinimumWidth(90)
 
         self._scroll_timer = QTimer(self)
@@ -346,20 +378,37 @@ class _TrackInfoWidget(QWidget):
         artists: tuple[str, ...],
         artist_urls: dict[str, str] | None = None,
         fallback_artist: str = "",
+        track_url: str = "",
     ) -> None:
         self._title = title or "Spotify"
         self._artists = tuple(a for a in artists if a.strip())
         self._artist_urls = dict(artist_urls or {})
+        self._track_url = (track_url or "").strip()
         self._fallback_artist_label = fallback_artist or ""
         self._scroll_offset = 0.0
         self._scroll_dir = 1
         self._scroll_pause_ticks = 30
+        self._hovered_artist_idx = -1
+        self._hovered_title = False
+        self.setCursor(Qt.ArrowCursor)
 
         full_credits = ", ".join(self._artists) if self._artists else self._fallback_artist_label
         tip = f"{self._title}\n{full_credits}" if full_credits else self._title
         self.setToolTip(tip)
         self._sync_scroll_timer()
         self.update()
+
+    def _has_direct_track_url(self) -> bool:
+        return bool(
+            re.search(
+                r"(?:spotify:(?:track|album|playlist):|/(?:track|album|playlist)/)[A-Za-z0-9]{22}",
+                self._track_url,
+            )
+        )
+
+    def _has_direct_artist_url(self, artist_name: str) -> bool:
+        raw = (self._artist_urls.get(artist_name) or "").strip()
+        return bool(re.search(r"(?:spotify:artist:|/artist/)[A-Za-z0-9]{22}", raw))
 
     def set_theme(self, theme: ThemeMode) -> None:
         self._theme = theme
@@ -442,6 +491,7 @@ class _TrackInfoWidget(QWidget):
         if hit_idx != self._hovered_artist_idx or hit_title != self._hovered_title:
             self._hovered_artist_idx = hit_idx
             self._hovered_title = hit_title
+            self.setCursor(Qt.PointingHandCursor if (hit_idx != -1 or hit_title) else Qt.ArrowCursor)
             self.update()
         super().mouseMoveEvent(event)
 
@@ -490,11 +540,14 @@ class _TrackInfoWidget(QWidget):
 
             t_elided = title_fm.elidedText(self._title, Qt.ElideRight, w)
             t_w = min(float(w), float(title_fm.horizontalAdvance(t_elided)))
-            self._title_hit_rect = QRectF(0, top_y, t_w, t_h)
+            can_click_title = self._has_direct_track_url()
+            if can_click_title:
+                self._title_hit_rect = QRectF(0, top_y, t_w, t_h)
+            is_title_hov = can_click_title and self._hovered_title
             draw_title_font = QFont(title_font)
-            draw_title_font.setUnderline(self._hovered_title)
+            draw_title_font.setUnderline(is_title_hov)
             painter.setFont(draw_title_font)
-            painter.setPen(title_accent if self._hovered_title else QColor(p["text"]))
+            painter.setPen(title_accent if is_title_hov else QColor(p["text"]))
             painter.drawText(QRectF(0, top_y, w, t_h), Qt.AlignVCenter | Qt.AlignLeft, t_elided)
 
             artist_y = top_y + t_h + gap
@@ -513,11 +566,13 @@ class _TrackInfoWidget(QWidget):
                 for idx, name in enumerate(self._artists):
                     nw = float(artist_fm.horizontalAdvance(name))
                     hit_rect = QRectF(x_cursor, artist_y, nw, a_h)
-                    visible_hit = hit_rect.intersected(QRectF(0, artist_y, w, a_h))
-                    if not visible_hit.isEmpty():
-                        self._artist_hit_rects.append((idx, name, visible_hit))
+                    can_click_artist = self._has_direct_artist_url(name)
+                    if can_click_artist:
+                        visible_hit = hit_rect.intersected(QRectF(0, artist_y, w, a_h))
+                        if not visible_hit.isEmpty():
+                            self._artist_hit_rects.append((idx, name, visible_hit))
 
-                    is_hov = idx == self._hovered_artist_idx
+                    is_hov = can_click_artist and idx == self._hovered_artist_idx
                     draw_font = QFont(artist_font)
                     draw_font.setUnderline(is_hov)
                     painter.setFont(draw_font)
@@ -540,11 +595,14 @@ class _TrackInfoWidget(QWidget):
             t_elided = title_fm.elidedText(self._title, Qt.ElideRight, w)
             t_h = title_fm.height()
             t_w = min(float(w), float(title_fm.horizontalAdvance(t_elided)))
-            self._title_hit_rect = QRectF(0, (h - t_h) / 2.0, t_w, t_h)
+            can_click_title = self._has_direct_track_url()
+            if can_click_title:
+                self._title_hit_rect = QRectF(0, (h - t_h) / 2.0, t_w, t_h)
+            is_title_hov = can_click_title and self._hovered_title
             draw_title_font = QFont(title_font)
-            draw_title_font.setUnderline(self._hovered_title)
+            draw_title_font.setUnderline(is_title_hov)
             painter.setFont(draw_title_font)
-            painter.setPen(title_accent if self._hovered_title else QColor(p["text"]))
+            painter.setPen(title_accent if is_title_hov else QColor(p["text"]))
             painter.drawText(QRectF(0, 0, w, h), Qt.AlignVCenter | Qt.AlignLeft, t_elided)
 
 
@@ -754,6 +812,7 @@ class SpotifyTaskbarWidget(QWidget):
                 artists,
                 state.artist_url_map(),
                 fallback_artist=state.artist,
+                track_url=state.track_url,
             )
             self._btn_play.set_icon_kind("pause" if state.is_playing else "play")
             self._art_badge.set_thumbnail_bytes(state.thumbnail_bytes)
