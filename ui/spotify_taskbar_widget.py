@@ -38,7 +38,9 @@ from ui.fluent import PALETTES, ThemeMode, animate_window_fade_in
 SPOTIFY_GREEN = "#1DB954"
 
 
-def _open_spotify_track(title: str, artist: str = "", track_url: str = "") -> bool:
+def _open_spotify_track(
+    title: str, artist: str = "", track_url: str = "", album: str = ""
+) -> bool:
     """Open the currently playing track's Single/Album page inside Spotify desktop."""
     clean_title = (title or "").strip()
     if not clean_title or clean_title.lower() == "spotify":
@@ -54,7 +56,9 @@ def _open_spotify_track(title: str, artist: str = "", track_url: str = "") -> bo
             from core.spotify_resolver import resolve_artist_credits
 
             _, _, resolved_url = resolve_artist_credits(
-                clean_title, (artist or "").strip()
+                clean_title,
+                (artist or "").strip(),
+                album_hint=(album or "").strip(),
             )
             if resolved_url:
                 raw_url = resolved_url.strip()
@@ -666,6 +670,7 @@ class SpotifyTaskbarWidget(QWidget):
                 self._track.title,
                 self._track.artist,
                 self._track.track_url,
+                self._track.album,
             )
         else:
             send_media_command("focus_spotify")
