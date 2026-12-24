@@ -1065,67 +1065,9 @@ def resolve_artist_credits(
     urls_out: dict[str, str] = {}
     track_url = ""
 
-    # 1. Try Spotify search HTML (works if SSR links are ever served)
-    try:
-        query = f"{a} {t}".strip() if a else t
-        search_url = f"https://open.spotify.com/search/{quote(query)}"
-        resp = requests.get(search_url, headers=HEADERS, timeout=6)
-        if resp.ok:
-            track_ids: list[str] = []
-            for m in re.finditer(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", resp.text):
-                tid = m.group(1)
-                if tid not in track_ids:
-                    track_ids.append(tid)
-                if len(track_ids) >= 5:
-                    break
-
-            target_t = _norm_compare(t)
-            target_a = _norm_compare(a)
-            best_score = -1
-            best_result: tuple[tuple[str, ...], dict[str, str], str] | None = None
-
-            for tid in track_ids:
-                try:
-                    col = _parse_embed_entity("track", tid)
-                except Exception:
-                    continue
-                if not col.tracks:
-                    continue
-                tr = col.tracks[0]
-                cand_t = _norm_compare(tr.title)
-                cand_a = _norm_compare(tr.artist)
-                score = 0
-                if cand_t == target_t:
-                    score += 10
-                elif target_t and (target_t in cand_t or cand_t in target_t):
-                    score += 6
-                if target_a:
-                    if target_a in cand_a:
-                        score += 8
-                    else:
-                        first_hint = target_a.split()[0]
-                        if first_hint and first_hint in cand_a:
-                            score += 4
-                if len(tr.artists_list) > 1:
-                    score += 1
-                if score > best_score and score >= 6:
-                    best_score = score
-                    best_result = (
-                        tuple(tr.artists_list),
-                        dict(tr.artist_urls),
-                        tr.track_url,
-                    )
-                if score >= 18:
-                    break
-
-            if best_result:
-                artists_out, urls_out, track_url = best_result
-    except Exception:
-        pass
-
-    # 2. Reliable fallback when open.spotify.com/search returns an SPA shell:
-    #    resolve each credited artist's real Spotify artist ID via Wikidata P1902
-    #    and verify against the playing track's embed page.
+    # Resolve each credited artist's real Spotify artist ID via Wikidata P1902
+    # and verify against the playing track's embed page. (open.spotify.com/search
+    # serves a client-only SPA shell with no track IDs.)
     if a and not urls_out:
         split_names = [
             p.strip()
