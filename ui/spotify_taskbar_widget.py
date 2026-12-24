@@ -39,13 +39,49 @@ SPOTIFY_GREEN = "#1DB954"
 
 
 def _open_spotify_track(title: str, artist: str = "", track_url: str = "") -> bool:
-    """Open the currently playing track inside Spotify desktop (or search fallback)."""
+    """Open the currently playing track's Single/Album page inside Spotify desktop."""
     clean_title = (title or "").strip()
     if not clean_title or clean_title.lower() == "spotify":
         return False
 
-    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
-    if m:
+    raw_url = (track_url or "").strip()
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", raw_url)
+    album_m = re.search(r"(?:spotify:album:|/album/)([A-Za-z0-9]{22})", raw_url)
+
+    # Resolve on demand if background metadata fetch hasn't populated track_url yet
+    if not m and not album_m:
+        try:
+            from core.spotify_resolver import resolve_artist_credits
+
+            _, _, resolved_url = resolve_artist_credits(
+                clean_title, (artist or "").strip()
+            )
+            if resolved_url:
+                raw_url = resolved_url.strip()
+                m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", raw_url)
+                album_m = re.search(r"(?:spotify:album:|/album/)([A-Za-z0-9]{22})", raw_url)
+        except Exception:
+            pass
+
+    if not album_m and m:
+        try:
+            from core.spotify_resolver import resolve_track_album_url
+
+            resolved_album = resolve_track_album_url(
+                f"https://open.spotify.com/track/{m.group(1)}"
+            )
+            if resolved_album:
+                album_m = re.search(
+                    r"(?:spotify:album:|/album/)([A-Za-z0-9]{22})", resolved_album
+                )
+        except Exception:
+            pass
+
+    if album_m:
+        aid = album_m.group(1)
+        target_uri = f"spotify:album:{aid}"
+        fallback_url = f"https://open.spotify.com/album/{aid}"
+    elif m:
         tid = m.group(1)
         target_uri = f"spotify:track:{tid}"
         fallback_url = f"https://open.spotify.com/track/{tid}"
