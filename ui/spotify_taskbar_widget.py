@@ -568,7 +568,7 @@ class SpotifyTaskbarWidget(QWidget):
         self._theme: ThemeMode = theme
         self._lang: str = lang or "en"
         self._track = SpotifyTrackState()
-        self._monitor = SpotifyMediaMonitor(self._on_monitor_update, interval_sec=1.0)
+        self._monitor = SpotifyMediaMonitor(self._on_monitor_update, interval_sec=0.25)
         self._running = False
         self._attached_tb_hwnd = 0
         self._menu_open = False
