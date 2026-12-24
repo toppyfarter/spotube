@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
+import re
 import sys
+import webbrowser
+from urllib.parse import quote
 
 from PySide6.QtCore import Property, QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap
@@ -32,6 +36,39 @@ from core.spotify_media import (
 from ui.fluent import PALETTES, ThemeMode, animate_window_fade_in
 
 SPOTIFY_GREEN = "#1DB954"
+
+
+def _open_spotify_track(title: str, artist: str = "", track_url: str = "") -> bool:
+    """Open the currently playing track inside Spotify desktop (or search fallback)."""
+    clean_title = (title or "").strip()
+    if not clean_title or clean_title.lower() == "spotify":
+        return False
+
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if m:
+        tid = m.group(1)
+        target_uri = f"spotify:track:{tid}"
+        fallback_url = f"https://open.spotify.com/track/{tid}"
+    else:
+        query = f"{clean_title} {(artist or '').strip()}".strip()
+        encoded = quote(query)
+        target_uri = f"spotify:search:{encoded}"
+        fallback_url = f"https://open.spotify.com/search/{encoded}"
+
+    if sys.platform == "win32":
+        try:
+            os.startfile(target_uri)  # type: ignore[attr-defined]
+            return True
+        except OSError:
+            try:
+                os.startfile(fallback_url)  # type: ignore[attr-defined]
+                return True
+            except OSError:
+                return False
+    try:
+        return bool(webbrowser.open(fallback_url))
+    except Exception:
+        return False
 
 
 class _TaskbarIconButton(QPushButton):
@@ -235,6 +272,7 @@ class _TrackInfoWidget(QWidget):
     """Displays title and FULL credited artist list where every artist is clickable to open their Spotify page."""
 
     artist_clicked = Signal(str, str)  # (artist_name, artist_url)
+    title_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -246,7 +284,9 @@ class _TrackInfoWidget(QWidget):
         self._font_size = 10
         self._show_artist = True
         self._hovered_artist_idx = -1
+        self._hovered_title = False
         self._artist_hit_rects: list[tuple[int, str, QRectF]] = []
+        self._title_hit_rect = QRectF()
         self._scroll_offset = 0.0
         self._scroll_dir = 1
         self._scroll_pause_ticks = 30
@@ -345,8 +385,9 @@ class _TrackInfoWidget(QWidget):
 
     def leaveEvent(self, event) -> None:
         self._is_hovering = False
-        if self._hovered_artist_idx != -1:
+        if self._hovered_artist_idx != -1 or self._hovered_title:
             self._hovered_artist_idx = -1
+            self._hovered_title = False
             self.update()
         super().leaveEvent(event)
 
@@ -357,8 +398,10 @@ class _TrackInfoWidget(QWidget):
             if rect.contains(pos):
                 hit_idx = idx
                 break
-        if hit_idx != self._hovered_artist_idx:
+        hit_title = hit_idx == -1 and not self._title_hit_rect.isEmpty() and self._title_hit_rect.contains(pos)
+        if hit_idx != self._hovered_artist_idx or hit_title != self._hovered_title:
             self._hovered_artist_idx = hit_idx
+            self._hovered_title = hit_title
             self.update()
         super().mouseMoveEvent(event)
 
@@ -370,12 +413,12 @@ class _TrackInfoWidget(QWidget):
                     self.artist_clicked.emit(name, self._artist_urls.get(name, ""))
                     super().mouseReleaseEvent(event)
                     return
-            # Clicking anywhere else (song title or blank space) redirects to primary artist page instead of the song
-            if self._artists:
-                primary = self._artists[0]
-                self.artist_clicked.emit(primary, self._artist_urls.get(primary, ""))
-            elif self._fallback_artist_label:
-                self.artist_clicked.emit("", "")
+            if not self._title_hit_rect.isEmpty() and self._title_hit_rect.contains(pos):
+                self.title_clicked.emit()
+                super().mouseReleaseEvent(event)
+                return
+            # Clicking blank space focuses Spotify instead of redirecting to the artist
+            self.artist_clicked.emit("", "")
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event) -> None:
@@ -387,6 +430,7 @@ class _TrackInfoWidget(QWidget):
         w = self.width()
         h = self.height()
         self._artist_hit_rects = []
+        self._title_hit_rect = QRectF()
 
         title_font = QFont("Segoe UI Variable Text", self._font_size)
         title_font.setWeight(QFont.DemiBold)
@@ -396,6 +440,7 @@ class _TrackInfoWidget(QWidget):
         artist_fm = QFontMetrics(artist_font)
 
         has_artist_line = self._show_artist and (bool(self._artists) or bool(self._fallback_artist_label))
+        title_accent = QColor(SPOTIFY_GREEN if self._theme != "light" else "#12843C")
         if has_artist_line:
             t_h = title_fm.height()
             a_h = artist_fm.height()
@@ -403,9 +448,13 @@ class _TrackInfoWidget(QWidget):
             total_h = t_h + gap + a_h
             top_y = (h - total_h) / 2.0
 
-            painter.setFont(title_font)
-            painter.setPen(QColor(p["text"]))
             t_elided = title_fm.elidedText(self._title, Qt.ElideRight, w)
+            t_w = min(float(w), float(title_fm.horizontalAdvance(t_elided)))
+            self._title_hit_rect = QRectF(0, top_y, t_w, t_h)
+            draw_title_font = QFont(title_font)
+            draw_title_font.setUnderline(self._hovered_title)
+            painter.setFont(draw_title_font)
+            painter.setPen(title_accent if self._hovered_title else QColor(p["text"]))
             painter.drawText(QRectF(0, top_y, w, t_h), Qt.AlignVCenter | Qt.AlignLeft, t_elided)
 
             artist_y = top_y + t_h + gap
@@ -448,9 +497,14 @@ class _TrackInfoWidget(QWidget):
 
             painter.restore()
         else:
-            painter.setFont(title_font)
-            painter.setPen(QColor(p["text"]))
             t_elided = title_fm.elidedText(self._title, Qt.ElideRight, w)
+            t_h = title_fm.height()
+            t_w = min(float(w), float(title_fm.horizontalAdvance(t_elided)))
+            self._title_hit_rect = QRectF(0, (h - t_h) / 2.0, t_w, t_h)
+            draw_title_font = QFont(title_font)
+            draw_title_font.setUnderline(self._hovered_title)
+            painter.setFont(draw_title_font)
+            painter.setPen(title_accent if self._hovered_title else QColor(p["text"]))
             painter.drawText(QRectF(0, 0, w, h), Qt.AlignVCenter | Qt.AlignLeft, t_elided)
 
 
@@ -535,6 +589,7 @@ class SpotifyTaskbarWidget(QWidget):
 
         self._info = _TrackInfoWidget(self)
         self._info.artist_clicked.connect(self._on_artist_clicked)
+        self._info.title_clicked.connect(self._on_title_clicked)
         row.addWidget(self._info, 1)
 
         self._controls_wrap = QWidget(self)
@@ -565,7 +620,17 @@ class SpotifyTaskbarWidget(QWidget):
 
     def _on_artist_clicked(self, artist_name: str, artist_url: str) -> None:
         if artist_name:
-            open_spotify_artist(artist_name, artist_url)
+            open_spotify_artist(artist_name, artist_url, track_title=self._track.title)
+        else:
+            send_media_command("focus_spotify")
+
+    def _on_title_clicked(self) -> None:
+        if self._track.has_session and self._track.title:
+            _open_spotify_track(
+                self._track.title,
+                self._track.artist,
+                self._track.track_url,
+            )
         else:
             send_media_command("focus_spotify")
 
@@ -782,7 +847,7 @@ class SpotifyTaskbarWidget(QWidget):
 
         if chosen in artist_actions:
             nm, url = artist_actions[chosen]
-            open_spotify_artist(nm, url)
+            open_spotify_artist(nm, url, track_title=self._track.title)
         elif chosen == act_spotify:
             send_media_command("focus_spotify")
         elif chosen == act_app:
