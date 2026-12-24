@@ -127,9 +127,8 @@ def open_spotify_artist(
         target_uri = f"spotify:artist:{aid}"
         fallback_url = f"https://open.spotify.com/artist/{aid}"
     elif artist_name and artist_name.strip().lower() not in ("spotify", ""):
-        encoded = quote(artist_name.strip())
-        target_uri = f"spotify:search:{encoded}"
-        fallback_url = f"https://open.spotify.com/search/{encoded}"
+        # Read-only for artists without a resolved direct Spotify URI (never fall back to search)
+        return False
     else:
         target_uri = "spotify:"
         fallback_url = "https://open.spotify.com/"
@@ -155,11 +154,12 @@ def open_spotify_artist(
             return False
 
 
-def _find_spotify_windows() -> list[tuple[int, str]]:
-    """Return list of (hwnd, window_title) for visible Spotify desktop windows."""
+def _find_spotify_windows(include_hidden: bool = False) -> list[tuple[int, str]]:
+    """Return list of (hwnd, window_title) for Spotify desktop windows."""
     if sys.platform != "win32":
         return []
     results: list[tuple[int, str]] = []
+    hidden_results: list[tuple[int, str]] = []
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -193,7 +193,8 @@ def _find_spotify_windows() -> list[tuple[int, str]]:
 
         def callback(hwnd, _lparam):
             try:
-                if not user32.IsWindowVisible(hwnd):
+                is_vis = bool(user32.IsWindowVisible(hwnd))
+                if not is_vis and not include_hidden:
                     return True
                 length = user32.GetWindowTextLengthW(hwnd)
                 if length <= 0:
@@ -218,7 +219,10 @@ def _find_spotify_windows() -> list[tuple[int, str]]:
                 user32.GetWindowTextW(hwnd, title_buf, length + 1)
                 title = (title_buf.value or "").strip()
                 if title:
-                    results.append((int(hwnd), title))
+                    if is_vis:
+                        results.append((int(hwnd), title))
+                    elif include_hidden:
+                        hidden_results.append((int(hwnd), title))
             except Exception:
                 pass
             return True
@@ -227,7 +231,7 @@ def _find_spotify_windows() -> list[tuple[int, str]]:
         user32.EnumWindows(cb, 0)
     except Exception:
         return []
-    return results
+    return results if results else hidden_results
 
 
 def _parse_spotify_window_title(raw_title: str) -> tuple[str, str, bool]:
@@ -242,7 +246,7 @@ def _parse_spotify_window_title(raw_title: str) -> tuple[str, str, bool]:
 
 
 def _query_window_state() -> SpotifyTrackState:
-    windows = _find_spotify_windows()
+    windows = _find_spotify_windows(include_hidden=True)
     if not windows:
         return SpotifyTrackState(source="none")
     for _hwnd, raw_title in windows:
@@ -577,6 +581,108 @@ def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
     return result
 
 
+def fetch_deezer_track_metadata(
+    title: str, artist: str
+) -> tuple[bytes | None, float, tuple[str, ...]]:
+    """Fetch album art bytes, duration (sec), and full artist credits from Deezer public API."""
+    t = (title or "").strip()
+    a = (artist or "").strip()
+    if not t or t.lower() in ("paused", "spotify", "not playing"):
+        return None, 0.0, ()
+    if a.lower() == "spotify":
+        a = ""
+    norm_t = _norm_meta_text(t)
+    norm_a = _norm_meta_text(a)
+    if not norm_t:
+        return None, 0.0, ()
+
+    art_bytes: bytes | None = None
+    duration_sec = 0.0
+    full_credits: tuple[str, ...] = ()
+
+    try:
+        query = f"{t} {a}".strip() if a else t
+        resp = _http_get(
+            "https://api.deezer.com/search",
+            params={"q": query, "limit": "8"},
+            timeout=5,
+        )
+        if not resp.ok:
+            return None, 0.0, ()
+        items = (resp.json() or {}).get("data") or []
+        best: dict | None = None
+        best_score = -1
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cand_t = _norm_meta_text(str(item.get("title") or ""))
+            cand_a = _norm_meta_text(str((item.get("artist") or {}).get("name") or ""))
+            if not cand_t:
+                continue
+            if cand_t == norm_t:
+                t_sc = 12
+            elif norm_t in cand_t or cand_t in norm_t:
+                t_sc = 5
+            else:
+                continue
+            a_sc = 0
+            if norm_a:
+                if cand_a == norm_a:
+                    a_sc = 10
+                elif norm_a in cand_a or cand_a in norm_a:
+                    a_sc = 6
+                else:
+                    tok = norm_a.split()[0]
+                    if len(tok) >= 3 and tok in cand_a.split():
+                        a_sc = 3
+                    else:
+                        continue
+            # Prefer exact variant match (e.g. Ultra Slowed vs Slowed)
+            sc = t_sc + a_sc
+            if sc > best_score:
+                best_score = sc
+                best = item
+
+        if best is None:
+            return None, 0.0, ()
+
+        try:
+            duration_sec = max(0.0, float(best.get("duration") or 0.0))
+        except (TypeError, ValueError):
+            duration_sec = 0.0
+
+        cover_url = str(
+            (best.get("album") or {}).get("cover_medium")
+            or (best.get("album") or {}).get("cover")
+            or ""
+        ).strip()
+        if cover_url:
+            art_bytes = _fetch_cover_bytes_cached(cover_url, timeout=5)
+
+        tid = best.get("id")
+        if tid:
+            try:
+                t_resp = _http_get(f"https://api.deezer.com/track/{tid}", timeout=5)
+                if t_resp.ok:
+                    tdata = t_resp.json() or {}
+                    raw_contribs = tdata.get("contributors") or []
+                    seen: set[str] = set()
+                    names: list[str] = []
+                    for c in raw_contribs:
+                        nm = str((c or {}).get("name") or "").strip()
+                        if nm and nm.lower() not in seen:
+                            seen.add(nm.lower())
+                            names.append(nm)
+                    if names:
+                        full_credits = tuple(names)
+            except Exception:
+                pass
+    except Exception:
+        return None, 0.0, ()
+
+    return art_bytes, duration_sec, full_credits
+
+
 def fetch_album_art_bytes(title: str, artist: str) -> bytes | None:
     """Backward-compatible wrapper returning album cover thumbnail bytes."""
     art, _dur = fetch_track_metadata(title, artist)
@@ -670,14 +776,15 @@ while ($null -ne [Console]::In.ReadLine()) {
                     $netStream.CopyTo($ms)
                     $bytes = $ms.ToArray()
                     $sig = "$($bytes.Length):$(if($bytes.Length -gt 0){$bytes[0]}else{0}):$(if($bytes.Length -gt 1){$bytes[$bytes.Length-1]}else{0})"
-                    if ($thumbKey -ne $lastThumbKey -or $sig -ne $lastThumbSig) {
+                    if ($bytes.Length -gt 64 -and ($thumbKey -ne $lastThumbKey -or $sig -ne $lastThumbSig -or $lastThumbEmpty)) {
                         $thumbB64 = [Convert]::ToBase64String($bytes)
                         $lastThumbSig = $sig
+                        $lastThumbKey = $thumbKey
+                        $lastThumbEmpty = $false
+                    } elseif ($bytes.Length -le 64) {
+                        $lastThumbEmpty = $true
                     }
-                    $lastThumbKey = $thumbKey
-                    $lastThumbEmpty = $false
                 } else {
-                    $lastThumbKey = $thumbKey
                     $lastThumbEmpty = $true
                 }
             } catch {
@@ -764,7 +871,7 @@ class _PsSmtcBridge:
                 line = proc.stdout.readline()
                 if not line:
                     self._terminate_locked()
-                    self._failed_until = time.monotonic() + 10.0
+                    self._failed_until = time.monotonic() + 2.0
                     return None
                 data = json.loads(line.strip())
                 if data.get("error"):
@@ -803,7 +910,7 @@ class _PsSmtcBridge:
                 )
             except Exception:
                 self._terminate_locked()
-                self._failed_until = time.monotonic() + 10.0
+                self._failed_until = time.monotonic() + 2.0
                 return None
 
     def _terminate_locked(self) -> None:
@@ -1324,8 +1431,24 @@ class SpotifyMediaMonitor:
                 it_art, it_dur = fetch_track_metadata(base_state.title, base_state.artist)
                 if need_art and it_art is not None:
                     art = it_art
+                    need_art = False
                 if need_dur and it_dur > 0.0:
                     dur = it_dur
+                    need_dur = False
+
+            # 4. Deezer public API fallback (great for phonk/underground tracks missing from iTunes/Wikidata!)
+            # Provides exact album art, duration, AND full credited artist list.
+            need_more_credits = len(self._cached_artists) <= 1
+            if need_art or need_dur or need_more_credits:
+                dz_art, dz_dur, dz_credits = fetch_deezer_track_metadata(base_state.title, base_state.artist)
+                if need_art and dz_art is not None:
+                    art = dz_art
+                    need_art = False
+                if need_dur and dz_dur > 0.0:
+                    dur = dz_dur
+                    need_dur = False
+                if dz_credits and len(dz_credits) > len(self._cached_artists):
+                    self._cached_artists = dz_credits
 
             if self._stop_event.is_set() or key != self._last_track_key:
                 return
