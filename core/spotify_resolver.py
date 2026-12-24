@@ -51,6 +51,79 @@ _TRACK_META_CACHE_LOCK = threading.Lock()
 _TRACK_META_CACHE: dict[str, tuple[int, str, str]] = {}
 _TRACK_META_CACHE_MAX = 300
 
+_ARTIST_ID_CACHE_LOCK = threading.Lock()
+_ARTIST_ID_CACHE: dict[str, str] = {}
+_ARTIST_ID_CACHE_MAX = 200
+
+_ARTIST_TOP_CACHE_LOCK = threading.Lock()
+# artist_id -> list[(norm_title, title, track_url)]
+_ARTIST_TOP_CACHE: dict[str, list[tuple[str, str, str]]] = {}
+_ARTIST_TOP_CACHE_MAX = 100
+
+
+def _match_track_in_catalog(
+    sp_id: str,
+    catalog: list[tuple[str, str, str, str, str, int, str]],
+    norm_track: str,
+    norm_album: str,
+) -> str:
+    """Find best matching track URL in a cached artist catalog and populate track meta cache."""
+    if not catalog or not norm_track:
+        return ""
+    best_entry: tuple[int, tuple[str, str, str, str, str, int, str]] | None = None
+    for entry in catalog:
+        nt, _t_title, _t_url, _a_url, na, _t_dur, _cov = entry
+        if nt == norm_track:
+            sc = 10
+        elif len(norm_track) >= 3 and (norm_track in nt or nt in norm_track):
+            sc = 5
+        else:
+            continue
+        if norm_album and na:
+            if na == norm_album:
+                sc += 8
+            elif norm_album in na or na in norm_album:
+                sc += 4
+        if best_entry is None or sc > best_entry[0]:
+            best_entry = (sc, entry)
+    if best_entry is not None:
+        _nt, _t_title, t_url, a_url, _na, t_dur, cov = best_entry[1]
+        _cache_track_meta(t_url, t_dur, cov, a_url)
+        return t_url
+    return ""
+
+
+def _get_artist_top_tracks_cached(sp_id: str) -> list[tuple[str, str, str]]:
+    """Fetch and cache an artist embed's top-10 tracks."""
+    with _ARTIST_TOP_CACHE_LOCK:
+        cached = _ARTIST_TOP_CACHE.get(sp_id)
+        if cached is not None:
+            return cached
+    rows: list[tuple[str, str, str]] = []
+    try:
+        col = _parse_embed_entity("artist", sp_id)
+        for tr in col.tracks:
+            rows.append((_norm_compare(tr.title), tr.title, tr.track_url))
+    except Exception:
+        return rows
+    if rows:
+        with _ARTIST_TOP_CACHE_LOCK:
+            if len(_ARTIST_TOP_CACHE) >= _ARTIST_TOP_CACHE_MAX:
+                oldest = next(iter(_ARTIST_TOP_CACHE))
+                _ARTIST_TOP_CACHE.pop(oldest, None)
+            _ARTIST_TOP_CACHE[sp_id] = rows
+    return rows
+
+
+def _remember_artist_id(norm_target: str, sp_id: str) -> None:
+    if not norm_target or not sp_id:
+        return
+    with _ARTIST_ID_CACHE_LOCK:
+        if len(_ARTIST_ID_CACHE) >= _ARTIST_ID_CACHE_MAX:
+            oldest = next(iter(_ARTIST_ID_CACHE))
+            _ARTIST_ID_CACHE.pop(oldest, None)
+        _ARTIST_ID_CACHE[norm_target] = sp_id
+
 
 def _cache_track_meta(track_url: str, duration_ms: int, cover_url: str, album_url: str) -> None:
     m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
@@ -1014,6 +1087,31 @@ def _resolve_artist_id_via_wikidata(
     norm_track = _norm_compare(track_hint)
     norm_album = _norm_compare(album_hint)
 
+    # Fast path: reuse previously resolved Spotify artist ID (skips Wikidata completely)
+    with _ARTIST_ID_CACHE_LOCK:
+        cached_sp_id = _ARTIST_ID_CACHE.get(norm_target, "")
+    if cached_sp_id:
+        if not norm_track:
+            return cached_sp_id, ""
+        # Check cached catalog first (also fills album_url, cover_url, duration_ms)
+        with _ARTIST_CATALOG_CACHE_LOCK:
+            cached_cat = _ARTIST_CATALOG_CACHE.get(cached_sp_id)
+        if cached_cat:
+            t_url = _match_track_in_catalog(cached_sp_id, cached_cat, norm_track, norm_album)
+            if t_url:
+                return cached_sp_id, t_url
+        # Check cached top-10 tracks
+        for nt, _tt, t_url in _get_artist_top_tracks_cached(cached_sp_id):
+            if nt == norm_track or (
+                len(norm_track) >= 3 and (norm_track in nt or nt in norm_track)
+            ):
+                return cached_sp_id, t_url
+        # Scan cached/uncached full catalog for the known artist before hitting Wikidata again
+        catalog = _get_artist_catalog_tracks(cached_sp_id)
+        t_url = _match_track_in_catalog(cached_sp_id, catalog, norm_track, norm_album)
+        if t_url:
+            return cached_sp_id, t_url
+
     try:
         search_resp = requests.get(
             "https://www.wikidata.org/w/api.php",
@@ -1118,49 +1216,31 @@ def _resolve_artist_id_via_wikidata(
         key=lambda x: -x[0],
     )
 
-    # If we have a currently playing track title, first check each candidate's embed top-10 (fast path)
+    # If we have a currently playing track title, check top candidates' embed top-10 in parallel
     if norm_track:
-        for _score, sp_id, _desc in ordered[:5]:
-            try:
-                col = _parse_embed_entity("artist", sp_id)
-                for tr in col.tracks:
-                    nt = _norm_compare(tr.title)
-                    if nt == norm_track or (
-                        len(norm_track) >= 3 and (norm_track in nt or nt in norm_track)
-                    ):
-                        return sp_id, tr.track_url
-            except Exception:
-                continue
+        top_ids = [sp_id for _score, sp_id, _desc in ordered[:3]]
+        with ThreadPoolExecutor(max_workers=len(top_ids)) as ex:
+            top_results = list(ex.map(_get_artist_top_tracks_cached, top_ids))
+        for sp_id, rows in zip(top_ids, top_results):
+            for nt, _tt, t_url in rows:
+                if nt == norm_track or (
+                    len(norm_track) >= 3 and (norm_track in nt or nt in norm_track)
+                ):
+                    _remember_artist_id(norm_target, sp_id)
+                    return sp_id, t_url
 
         # Not in top 10 — scan the artist's full SSR album/single catalog (cached per artist)
         for _score, sp_id, _desc in ordered[:2]:
             catalog = _get_artist_catalog_tracks(sp_id)
-            if not catalog:
-                continue
-            best_entry: tuple[int, tuple[str, str, str, str, str, int, str]] | None = None
-            for entry in catalog:
-                nt, _t_title, _t_url, _a_url, na, _t_dur, _cov = entry
-                if nt == norm_track:
-                    sc = 10
-                elif len(norm_track) >= 3 and (norm_track in nt or nt in norm_track):
-                    sc = 5
-                else:
-                    continue
-                if norm_album and na:
-                    if na == norm_album:
-                        sc += 8
-                    elif norm_album in na or na in norm_album:
-                        sc += 4
-                if best_entry is None or sc > best_entry[0]:
-                    best_entry = (sc, entry)
-            if best_entry is not None:
-                _nt, _t_title, t_url, a_url, _na, t_dur, cov = best_entry[1]
-                _cache_track_meta(t_url, t_dur, cov, a_url)
+            t_url = _match_track_in_catalog(sp_id, catalog, norm_track, norm_album)
+            if t_url:
+                _remember_artist_id(norm_target, sp_id)
                 return sp_id, t_url
 
     # Otherwise, return the highest-scoring candidate if it clearly matches the name
     top_score, top_id, _top_desc = ordered[0]
     if top_score >= 12:
+        _remember_artist_id(norm_target, top_id)
         return top_id, ""
     return "", ""
 
