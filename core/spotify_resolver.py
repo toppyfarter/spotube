@@ -889,11 +889,16 @@ def _resolve_artist_id_via_wikidata(
         )
         if not search_resp.ok:
             return "", ""
-        ids = [
-            item["id"]
+        search_items = [
+            item
             for item in (search_resp.json().get("search") or [])
             if isinstance(item, dict) and item.get("id")
         ]
+        ids = [item["id"] for item in search_items]
+        search_labels = {
+            item["id"]: _clean_text(item.get("label") or "")
+            for item in search_items
+        }
         if not ids:
             return "", ""
 
@@ -902,8 +907,8 @@ def _resolve_artist_id_via_wikidata(
             params={
                 "action": "wbgetentities",
                 "ids": "|".join(ids),
-                "props": "claims|labels|descriptions",
-                "languages": "en",
+                "props": "claims|labels|descriptions|sitelinks",
+                "languages": "en|mul",
                 "format": "json",
             },
             headers=APP_API_HEADERS,
@@ -915,7 +920,7 @@ def _resolve_artist_id_via_wikidata(
     except Exception:
         return "", ""
 
-    candidates: list[tuple[int, str, str]] = []  # (score, spotify_artist_id, desc)
+    candidates: list[tuple[float, str, str]] = []  # (score, spotify_artist_id, desc)
     for eid in ids:
         ent = entities.get(eid)
         if not isinstance(ent, dict):
@@ -930,7 +935,12 @@ def _resolve_artist_id_via_wikidata(
         if not re.fullmatch(r"[A-Za-z0-9]{22}", sp_id):
             continue
 
-        label = _clean_text(ent.get("labels", {}).get("en", {}).get("value") or "")
+        labels = ent.get("labels") or {}
+        label = _clean_text(
+            (labels.get("en") or {}).get("value")
+            or (labels.get("mul") or {}).get("value")
+            or search_labels.get(eid, "")
+        )
         desc = _clean_text(ent.get("descriptions", {}).get("en", {}).get("value") or "")
         low_desc = desc.lower()
         norm_label = _norm_compare(label)
@@ -952,13 +962,14 @@ def _resolve_artist_id_via_wikidata(
         elif re.search(r"\(born\s+(?:19[7-9]\d|20\d{2})\)", low_desc):
             score += 3
 
-        candidates.append((score, sp_id, desc))
+        sitelink_count = len(ent.get("sitelinks") or {})
+        candidates.append((score + min(sitelink_count, 100) * 0.01, sp_id, desc))
 
     if not candidates:
         return "", ""
 
     # Deduplicate by Spotify artist ID keeping highest score
-    best_by_id: dict[str, tuple[int, str]] = {}
+    best_by_id: dict[str, tuple[float, str]] = {}
     for score, sp_id, desc in candidates:
         if sp_id not in best_by_id or score > best_by_id[sp_id][0]:
             best_by_id[sp_id] = (score, desc)
