@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import List
 from urllib.parse import quote, urlparse
@@ -39,6 +40,139 @@ _ARTIST_URL_CACHE_MAX = 200
 _ALBUM_URL_CACHE_LOCK = threading.Lock()
 _ALBUM_URL_CACHE: dict[str, str] = {}
 _ALBUM_URL_CACHE_MAX = 200
+
+_ARTIST_CATALOG_CACHE_LOCK = threading.Lock()
+# artist_id -> list[(norm_title, title, track_url, album_url, norm_album, duration_ms, cover_url)]
+_ARTIST_CATALOG_CACHE: dict[str, list[tuple[str, str, str, str, str, int, str]]] = {}
+_ARTIST_CATALOG_CACHE_MAX = 40
+
+_TRACK_META_CACHE_LOCK = threading.Lock()
+# track_id -> (duration_ms, cover_url, album_url)
+_TRACK_META_CACHE: dict[str, tuple[int, str, str]] = {}
+_TRACK_META_CACHE_MAX = 300
+
+
+def _cache_track_meta(track_url: str, duration_ms: int, cover_url: str, album_url: str) -> None:
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if not m:
+        return
+    tid = m.group(1)
+    with _TRACK_META_CACHE_LOCK:
+        if len(_TRACK_META_CACHE) >= _TRACK_META_CACHE_MAX:
+            oldest = next(iter(_TRACK_META_CACHE))
+            _TRACK_META_CACHE.pop(oldest, None)
+        _TRACK_META_CACHE[tid] = (int(duration_ms or 0), cover_url or "", album_url or "")
+    if album_url:
+        with _ALBUM_URL_CACHE_LOCK:
+            if len(_ALBUM_URL_CACHE) >= _ALBUM_URL_CACHE_MAX:
+                oldest = next(iter(_ALBUM_URL_CACHE))
+                _ALBUM_URL_CACHE.pop(oldest, None)
+            _ALBUM_URL_CACHE[tid] = album_url
+
+
+def get_cached_track_meta(track_url: str) -> tuple[int, str, str]:
+    """Return cached (duration_ms, cover_url, album_url) for a track URL, or (0, '', '')."""
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if not m:
+        return 0, "", ""
+    with _TRACK_META_CACHE_LOCK:
+        return _TRACK_META_CACHE.get(m.group(1), (0, "", ""))
+
+
+def _fetch_album_embed_tracks(
+    album_id: str,
+) -> list[tuple[str, str, str, str, str, int, str]]:
+    """Return track entries from a Spotify album/single embed page."""
+    entries: list[tuple[str, str, str, str, str, int, str]] = []
+    try:
+        resp = requests.get(
+            f"https://open.spotify.com/embed/album/{album_id}",
+            headers=HEADERS,
+            timeout=6,
+        )
+        if not resp.ok:
+            return entries
+        data = _extract_next_data(resp.text)
+        entity = (
+            data.get("props", {})
+            .get("pageProps", {})
+            .get("state", {})
+            .get("data", {})
+            .get("entity", {})
+        )
+        if not isinstance(entity, dict):
+            return entries
+        album_url = f"https://open.spotify.com/album/{album_id}"
+        norm_album = _norm_compare(str(entity.get("name") or ""))
+        cover_url = ""
+        imgs = (entity.get("visualIdentity") or {}).get("image") or []
+        if imgs and isinstance(imgs[0], dict):
+            cover_url = str(imgs[0].get("url") or "").strip()
+        if not cover_url:
+            sources = (entity.get("coverArt") or {}).get("sources") or []
+            if sources and isinstance(sources[0], dict):
+                cover_url = str(sources[0].get("url") or "").strip()
+        for t in entity.get("trackList") or []:
+            if not isinstance(t, dict):
+                continue
+            t_uri = str(t.get("uri") or "")
+            t_id = t_uri.split(":")[-1] if ":" in t_uri else ""
+            if not re.fullmatch(r"[A-Za-z0-9]{22}", t_id):
+                continue
+            t_title = _clean_text(str(t.get("title") or ""))
+            if not t_title:
+                continue
+            t_dur = int(t.get("duration") or 0)
+            t_url = f"https://open.spotify.com/track/{t_id}"
+            entries.append(
+                (_norm_compare(t_title), t_title, t_url, album_url, norm_album, t_dur, cover_url)
+            )
+    except Exception:
+        return entries
+    return entries
+
+
+def _get_artist_catalog_tracks(
+    artist_id: str,
+) -> list[tuple[str, str, str, str, str, int, str]]:
+    """Fetch and cache all tracks across an artist's Spotify SSR album/single releases."""
+    with _ARTIST_CATALOG_CACHE_LOCK:
+        cached = _ARTIST_CATALOG_CACHE.get(artist_id)
+        if cached is not None:
+            return cached
+
+    album_ids: list[str] = []
+    try:
+        resp = requests.get(
+            f"https://open.spotify.com/artist/{artist_id}",
+            headers=APP_API_HEADERS,
+            timeout=6,
+        )
+        if resp.ok:
+            seen: set[str] = set()
+            for am in re.finditer(r"(?:spotify:album:|/album/)([A-Za-z0-9]{22})", resp.text):
+                aid = am.group(1)
+                if aid not in seen:
+                    seen.add(aid)
+                    album_ids.append(aid)
+    except Exception:
+        album_ids = []
+
+    catalog: list[tuple[str, str, str, str, str, int, str]] = []
+    if album_ids:
+        # Cap at 40 releases so massive discographies stay fast
+        batch = album_ids[:40]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for chunk in ex.map(_fetch_album_embed_tracks, batch):
+                catalog.extend(chunk)
+
+    if catalog:
+        with _ARTIST_CATALOG_CACHE_LOCK:
+            if len(_ARTIST_CATALOG_CACHE) >= _ARTIST_CATALOG_CACHE_MAX:
+                oldest = next(iter(_ARTIST_CATALOG_CACHE))
+                _ARTIST_CATALOG_CACHE.pop(oldest, None)
+            _ARTIST_CATALOG_CACHE[artist_id] = catalog
+    return catalog
 
 _MUSIC_DESC_WORDS = (
     "singer",
@@ -867,6 +1001,7 @@ def resolve_spotify_url(url: str) -> SpotifyCollection:
 def _resolve_artist_id_via_wikidata(
     artist_name: str,
     track_hint: str = "",
+    album_hint: str = "",
 ) -> tuple[str, str]:
     """Resolve a Spotify artist ID via Wikidata P1902, disambiguated against track_hint.
 
@@ -877,6 +1012,7 @@ def _resolve_artist_id_via_wikidata(
         return "", ""
     norm_target = _norm_compare(clean_name)
     norm_track = _norm_compare(track_hint)
+    norm_album = _norm_compare(album_hint)
 
     try:
         search_resp = requests.get(
@@ -982,7 +1118,7 @@ def _resolve_artist_id_via_wikidata(
         key=lambda x: -x[0],
     )
 
-    # If we have a currently playing track title, verify against each candidate's Spotify embed top tracks
+    # If we have a currently playing track title, first check each candidate's embed top-10 (fast path)
     if norm_track:
         for _score, sp_id, _desc in ordered[:5]:
             try:
@@ -995,6 +1131,32 @@ def _resolve_artist_id_via_wikidata(
                         return sp_id, tr.track_url
             except Exception:
                 continue
+
+        # Not in top 10 — scan the artist's full SSR album/single catalog (cached per artist)
+        for _score, sp_id, _desc in ordered[:2]:
+            catalog = _get_artist_catalog_tracks(sp_id)
+            if not catalog:
+                continue
+            best_entry: tuple[int, tuple[str, str, str, str, str, int, str]] | None = None
+            for entry in catalog:
+                nt, _t_title, _t_url, _a_url, na, _t_dur, _cov = entry
+                if nt == norm_track:
+                    sc = 10
+                elif len(norm_track) >= 3 and (norm_track in nt or nt in norm_track):
+                    sc = 5
+                else:
+                    continue
+                if norm_album and na:
+                    if na == norm_album:
+                        sc += 8
+                    elif norm_album in na or na in norm_album:
+                        sc += 4
+                if best_entry is None or sc > best_entry[0]:
+                    best_entry = (sc, entry)
+            if best_entry is not None:
+                _nt, _t_title, t_url, a_url, _na, t_dur, cov = best_entry[1]
+                _cache_track_meta(t_url, t_dur, cov, a_url)
+                return sp_id, t_url
 
     # Otherwise, return the highest-scoring candidate if it clearly matches the name
     top_score, top_id, _top_desc = ordered[0]
@@ -1043,7 +1205,7 @@ def resolve_artist_profile_url(artist_name: str, track_hint: str = "") -> str:
 
 
 def resolve_artist_credits(
-    title: str, artist_hint: str = ""
+    title: str, artist_hint: str = "", album_hint: str = ""
 ) -> tuple[tuple[str, ...], dict[str, str], str]:
     """Fetch full credited artists and each artist's Spotify profile URL for a playing track.
 
@@ -1051,6 +1213,7 @@ def resolve_artist_credits(
     """
     t = (title or "").strip()
     a = (artist_hint or "").strip()
+    alb = (album_hint or "").strip()
     if not t or t.lower() in ("paused", "spotify", "not playing"):
         return (), {}, ""
     if a.lower() == "spotify":
@@ -1066,8 +1229,7 @@ def resolve_artist_credits(
     track_url = ""
 
     # Resolve each credited artist's real Spotify artist ID via Wikidata P1902
-    # and verify against the playing track's embed page. (open.spotify.com/search
-    # serves a client-only SPA shell with no track IDs.)
+    # and verify against the artist's embed top-10 or full SSR album catalog.
     if a and not urls_out:
         split_names = [
             p.strip()
@@ -1077,7 +1239,9 @@ def resolve_artist_credits(
         if split_names:
             artists_out = tuple(split_names)
             for name in split_names[:4]:
-                sp_id, matched_turl = _resolve_artist_id_via_wikidata(name, track_hint=t)
+                sp_id, matched_turl = _resolve_artist_id_via_wikidata(
+                    name, track_hint=t, album_hint=alb
+                )
                 if sp_id:
                     urls_out[name] = f"https://open.spotify.com/artist/{sp_id}"
                 if matched_turl and not track_url:
