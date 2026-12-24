@@ -956,12 +956,14 @@ class SpotifyMediaMonitor:
         key = (base_state.title.lower(), base_state.artist.lower())
 
         def _worker() -> None:
-            art, dur = fetch_track_metadata(base_state.title, base_state.artist)
             full_artists: tuple[str, ...] = ()
             artist_url_pairs: tuple[tuple[str, str], ...] = ()
             track_url = ""
             try:
-                from core.spotify_resolver import resolve_artist_credits
+                from core.spotify_resolver import (
+                    resolve_artist_credits,
+                    resolve_track_album_url,
+                )
 
                 fa, umap, turl = resolve_artist_credits(base_state.title, base_state.artist)
                 if fa:
@@ -970,8 +972,36 @@ class SpotifyMediaMonitor:
                     artist_url_pairs = tuple(sorted(umap.items()))
                 if turl:
                     track_url = turl
+                    resolve_track_album_url(turl)
             except Exception:
                 pass
+
+            if self._stop_event.is_set() or key != self._last_track_key:
+                return
+            if full_artists:
+                self._cached_artists = full_artists
+            if artist_url_pairs:
+                self._cached_artist_urls = artist_url_pairs
+            if track_url:
+                self._cached_track_url = track_url
+
+            if full_artists or artist_url_pairs or track_url:
+                effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
+                display_artist = ", ".join(effective_artists) if effective_artists else base_state.artist
+                quick_state = replace(
+                    base_state,
+                    artist=display_artist,
+                    artists=effective_artists,
+                    artist_urls=self._cached_artist_urls,
+                    track_url=self._cached_track_url,
+                    thumbnail_bytes=self._cached_art or base_state.thumbnail_bytes,
+                    duration_sec=base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration,
+                    position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
+                )
+                self._last_state = quick_state
+                self._callback(quick_state)
+
+            art, dur = fetch_track_metadata(base_state.title, base_state.artist)
 
             if self._stop_event.is_set() or key != self._last_track_key:
                 return
@@ -979,12 +1009,6 @@ class SpotifyMediaMonitor:
                 self._cached_art = art
             if dur > 0.0 and base_state.duration_sec <= 0.1:
                 self._cached_duration = dur
-            if full_artists:
-                self._cached_artists = full_artists
-            if artist_url_pairs:
-                self._cached_artist_urls = artist_url_pairs
-            if track_url:
-                self._cached_track_url = track_url
 
             effective_dur = base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration
             effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
