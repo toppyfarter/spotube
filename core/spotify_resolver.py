@@ -36,6 +36,10 @@ _ARTIST_URL_CACHE_LOCK = threading.Lock()
 _ARTIST_URL_CACHE: dict[tuple[str, str], str] = {}
 _ARTIST_URL_CACHE_MAX = 200
 
+_ALBUM_URL_CACHE_LOCK = threading.Lock()
+_ALBUM_URL_CACHE: dict[str, str] = {}
+_ALBUM_URL_CACHE_MAX = 200
+
 _MUSIC_DESC_WORDS = (
     "singer",
     "rapper",
@@ -1145,3 +1149,48 @@ def resolve_artist_credits(
                 _CREDITS_CACHE.pop(oldest, None)
             _CREDITS_CACHE[cache_key] = result
     return result
+
+
+def resolve_track_album_url(track_url: str) -> str:
+    """Resolve a Spotify track URL/URI to its Single/Album page URL via the music:album meta tag."""
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if not m:
+        return ""
+    tid = m.group(1)
+
+    with _ALBUM_URL_CACHE_LOCK:
+        cached = _ALBUM_URL_CACHE.get(tid)
+        if cached:
+            return cached
+
+    album_url = ""
+    try:
+        resp = requests.get(
+            f"https://open.spotify.com/track/{tid}",
+            headers=APP_API_HEADERS,
+            timeout=6,
+        )
+        if resp.ok:
+            am = re.search(
+                r'<meta[^>]+name=["\']music:album["\'][^>]+content=["\']https?://open\.spotify\.com/album/([A-Za-z0-9]{22})["\']',
+                resp.text,
+                re.I,
+            )
+            if not am:
+                am = re.search(
+                    r'<meta[^>]+content=["\']https?://open\.spotify\.com/album/([A-Za-z0-9]{22})["\'][^>]+name=["\']music:album["\']',
+                    resp.text,
+                    re.I,
+                )
+            if am:
+                album_url = f"https://open.spotify.com/album/{am.group(1)}"
+    except Exception:
+        album_url = ""
+
+    if album_url:
+        with _ALBUM_URL_CACHE_LOCK:
+            if len(_ALBUM_URL_CACHE) >= _ALBUM_URL_CACHE_MAX:
+                oldest = next(iter(_ALBUM_URL_CACHE))
+                _ALBUM_URL_CACHE.pop(oldest, None)
+            _ALBUM_URL_CACHE[tid] = album_url
+    return album_url
