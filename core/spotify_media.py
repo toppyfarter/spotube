@@ -338,6 +338,90 @@ def _try_query_winsdk_smtc() -> SpotifyTrackState | None:
         return None
 
 
+def _norm_meta_text(text: str) -> str:
+    """Normalize track/artist text for loose exact-match comparison."""
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _fetch_spotify_oembed_art(track_url: str) -> bytes | None:
+    """Fetch the exact cover artwork for a resolved Spotify track URL via oEmbed."""
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if not m:
+        return None
+    canonical = f"https://open.spotify.com/track/{m.group(1)}"
+    try:
+        import requests
+
+        resp = requests.get(
+            "https://open.spotify.com/oembed",
+            params={"url": canonical},
+            timeout=5,
+        )
+        if not resp.ok:
+            return None
+        thumb_url = str((resp.json() or {}).get("thumbnail_url") or "").strip()
+        if not thumb_url:
+            return None
+        img_resp = requests.get(thumb_url, timeout=6)
+        if img_resp.ok and img_resp.content:
+            return img_resp.content
+    except Exception:
+        return None
+    return None
+
+
+def _pick_best_itunes_match(results: list[dict], title: str, artist: str) -> dict | None:
+    """Pick the iTunes result that actually matches both track title and artist."""
+    target_t = _norm_meta_text(title)
+    target_a = _norm_meta_text(artist)
+    if not target_t:
+        return None
+
+    best: dict | None = None
+    best_score = -1
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        cand_t = _norm_meta_text(str(item.get("trackName") or ""))
+        cand_a = _norm_meta_text(str(item.get("artistName") or ""))
+        if not cand_t:
+            continue
+
+        # Require a real title match — never blindly accept a different song
+        if cand_t == target_t:
+            t_score = 10
+        elif target_t in cand_t or cand_t in target_t:
+            # Penalize cover/instrumental/sped-up mismatches unless requested
+            if any(
+                tag in cand_t and tag not in target_t
+                for tag in ("instrumental", "sped up", "slowed", "remix", "karaoke", "cover")
+            ):
+                continue
+            t_score = 5
+        else:
+            continue
+
+        a_score = 0
+        if target_a:
+            if target_a == cand_a:
+                a_score = 10
+            elif target_a in cand_a or cand_a in target_a:
+                a_score = 6
+            else:
+                first_tok = target_a.split()[0]
+                if len(first_tok) >= 3 and first_tok in cand_a.split():
+                    a_score = 3
+                else:
+                    # Wrong artist (e.g., cover version)
+                    continue
+
+        score = t_score + a_score
+        if score > best_score:
+            best_score = score
+            best = item
+    return best
+
+
 def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
     """Fetch album cover thumbnail bytes and duration (seconds) via iTunes Search API (no auth)."""
     t = (title or "").strip()
@@ -359,21 +443,21 @@ def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
         query = f"{a} {t}".strip() if a else t
         resp = requests.get(
             "https://itunes.apple.com/search",
-            params={"term": query, "entity": "song", "limit": "1"},
+            params={"term": query, "entity": "song", "limit": "10"},
             timeout=5,
         )
         if resp.ok:
             data = resp.json()
             results = data.get("results") or []
-            if results:
-                first = results[0]
-                raw_ms = first.get("trackTimeMillis")
+            matched = _pick_best_itunes_match(results, t, a)
+            if matched is not None:
+                raw_ms = matched.get("trackTimeMillis")
                 if raw_ms:
                     try:
                         duration_sec = max(0.0, float(raw_ms) / 1000.0)
                     except (TypeError, ValueError):
                         duration_sec = 0.0
-                art_url = str(first.get("artworkUrl100") or "").strip()
+                art_url = str(matched.get("artworkUrl100") or "").strip()
                 if art_url:
                     art_url = art_url.replace("100x100bb", "300x300bb")
                     img_resp = requests.get(art_url, timeout=6)
@@ -1001,11 +1085,28 @@ class SpotifyMediaMonitor:
                 self._last_state = quick_state
                 self._callback(quick_state)
 
-            art, dur = fetch_track_metadata(base_state.title, base_state.artist)
+            art, dur = (None, 0.0)
+            need_art = not base_state.thumbnail_bytes and not self._cached_art
+            need_dur = base_state.duration_sec <= 0.1
+
+            # Prefer Spotify's exact oEmbed artwork for the resolved track before iTunes
+            if need_art and track_url:
+                sp_art = _fetch_spotify_oembed_art(track_url)
+                if sp_art:
+                    art = sp_art
+                    need_art = False
+
+            if need_art or need_dur:
+                it_art, it_dur = fetch_track_metadata(base_state.title, base_state.artist)
+                if need_art and it_art is not None:
+                    art = it_art
+                if need_dur and it_dur > 0.0:
+                    dur = it_dur
 
             if self._stop_event.is_set() or key != self._last_track_key:
                 return
-            if art is not None:
+            # Never overwrite exact Spotify SMTC artwork with third-party fallback art
+            if art is not None and not base_state.thumbnail_bytes and not self._cached_art:
                 self._cached_art = art
             if dur > 0.0 and base_state.duration_sec <= 0.1:
                 self._cached_duration = dur
@@ -1019,7 +1120,7 @@ class SpotifyMediaMonitor:
                 artists=effective_artists,
                 artist_urls=self._cached_artist_urls,
                 track_url=self._cached_track_url,
-                thumbnail_bytes=self._cached_art or base_state.thumbnail_bytes,
+                thumbnail_bytes=base_state.thumbnail_bytes or self._cached_art,
                 duration_sec=effective_dur,
                 position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
             )
