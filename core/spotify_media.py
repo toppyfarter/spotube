@@ -339,6 +339,49 @@ def _try_query_winsdk_smtc() -> SpotifyTrackState | None:
         return None
 
 
+_COVER_URL_CACHE_LOCK = threading.Lock()
+_COVER_URL_CACHE: dict[str, bytes] = {}
+_COVER_URL_CACHE_MAX = 160
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def _http_get(url: str, **kwargs):
+    """GET with a shared requests.Session for HTTP keep-alive connection reuse."""
+    global _HTTP_SESSION
+    import requests
+
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            _HTTP_SESSION = requests.Session()
+        sess = _HTTP_SESSION
+    return sess.get(url, **kwargs)
+
+
+def _fetch_cover_bytes_cached(cover_url: str, timeout: int = 5) -> bytes | None:
+    """Download cover image bytes with in-memory URL caching (0ms for same-album tracks)."""
+    u = (cover_url or "").strip()
+    if not u:
+        return None
+    with _COVER_URL_CACHE_LOCK:
+        cached = _COVER_URL_CACHE.get(u)
+        if cached:
+            return cached
+    try:
+        resp = _http_get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+        if resp.ok and resp.content:
+            data = resp.content
+            with _COVER_URL_CACHE_LOCK:
+                if len(_COVER_URL_CACHE) >= _COVER_URL_CACHE_MAX:
+                    oldest = next(iter(_COVER_URL_CACHE))
+                    _COVER_URL_CACHE.pop(oldest, None)
+                _COVER_URL_CACHE[u] = data
+            return data
+    except Exception:
+        return None
+    return None
+
+
 def _norm_meta_text(text: str) -> str:
     """Normalize track/artist text for loose exact-match comparison."""
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
@@ -391,13 +434,7 @@ def _fetch_spotify_embed_track_meta(track_url: str) -> tuple[bytes | None, float
             if sources and isinstance(sources[0], dict):
                 thumb_url = str(sources[0].get("url") or "").strip()
         if thumb_url:
-            img_resp = requests.get(
-                thumb_url,
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=6,
-            )
-            if img_resp.ok and img_resp.content:
-                art_bytes = img_resp.content
+            art_bytes = _fetch_cover_bytes_cached(thumb_url, timeout=5)
     except Exception:
         pass
     return art_bytes, duration_sec
@@ -575,6 +612,8 @@ function Await($WinRtTask, $ResultType) {
 $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $lastThumbKey = ""
+$lastThumbSig = ""
+$lastThumbEmpty = $true
 while ($null -ne [Console]::In.ReadLine()) {
     try {
         $target = $null
@@ -593,6 +632,8 @@ while ($null -ne [Console]::In.ReadLine()) {
         }
         if ($null -eq $target) {
             $lastThumbKey = ""
+            $lastThumbSig = ""
+            $lastThumbEmpty = $true
             [Console]::Out.WriteLine('{"has_session":false}')
             [Console]::Out.Flush()
             continue
@@ -617,20 +658,35 @@ while ($null -ne [Console]::In.ReadLine()) {
         if ($pos -lt 0) { $pos = 0.0 }
         $thumbKey = "$title|$artist|$album"
         $thumbB64 = ""
-        if ($thumbKey -ne $lastThumbKey -and $props -and $props.Thumbnail) {
+        if (($thumbKey -ne $lastThumbKey -or $lastThumbEmpty) -and $props -and $props.Thumbnail) {
+            $tstream = $null
+            $netStream = $null
+            $ms = $null
             try {
                 $tstream = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
                 if ($tstream -and $tstream.Size -gt 0 -and $tstream.Size -lt 2097152) {
                     $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($tstream)
                     $ms = New-Object System.IO.MemoryStream
                     $netStream.CopyTo($ms)
-                    $thumbB64 = [Convert]::ToBase64String($ms.ToArray())
-                    $ms.Dispose()
-                    $netStream.Dispose()
+                    $bytes = $ms.ToArray()
+                    $sig = "$($bytes.Length):$(if($bytes.Length -gt 0){$bytes[0]}else{0}):$(if($bytes.Length -gt 1){$bytes[$bytes.Length-1]}else{0})"
+                    if ($thumbKey -ne $lastThumbKey -or $sig -ne $lastThumbSig) {
+                        $thumbB64 = [Convert]::ToBase64String($bytes)
+                        $lastThumbSig = $sig
+                    }
                     $lastThumbKey = $thumbKey
+                    $lastThumbEmpty = $false
+                } else {
+                    $lastThumbKey = $thumbKey
+                    $lastThumbEmpty = $true
                 }
             } catch {
                 $thumbB64 = ""
+                $lastThumbEmpty = $true
+            } finally {
+                if ($ms) { $ms.Dispose() }
+                if ($netStream) { $netStream.Dispose() }
+                if ($tstream) { $tstream.Dispose() }
             }
         }
         $obj = @{
@@ -1147,6 +1203,38 @@ class SpotifyMediaMonitor:
         key = (base_state.title.lower(), base_state.artist.lower())
 
         def _worker() -> None:
+            # Fast parallel art preview: if SMTC has no thumbnail, query validated iTunes
+            # concurrently so exact matches (e.g. singles) appear within ~200ms while Spotify resolves.
+            if not base_state.thumbnail_bytes and not self._cached_art:
+                def _fast_itunes() -> None:
+                    it_art, it_dur = fetch_track_metadata(base_state.title, base_state.artist)
+                    if self._stop_event.is_set() or key != self._last_track_key:
+                        return
+                    changed = False
+                    if it_art is not None and not self._cached_art:
+                        self._cached_art = it_art
+                        changed = True
+                    if it_dur > 0.0 and base_state.duration_sec <= 0.1 and self._cached_duration <= 0.1:
+                        self._cached_duration = it_dur
+                        changed = True
+                    if changed:
+                        effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
+                        display_artist = ", ".join(effective_artists) if effective_artists else base_state.artist
+                        fast_state = replace(
+                            base_state,
+                            artist=display_artist,
+                            artists=effective_artists,
+                            artist_urls=self._cached_artist_urls,
+                            track_url=self._cached_track_url,
+                            thumbnail_bytes=base_state.thumbnail_bytes or self._cached_art,
+                            duration_sec=base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration,
+                            position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
+                        )
+                        self._last_state = fast_state
+                        self._callback(fast_state)
+
+                threading.Thread(target=_fast_itunes, name="SpotifyFastArt", daemon=True).start()
+
             full_artists: tuple[str, ...] = ()
             artist_url_pairs: tuple[tuple[str, str], ...] = ()
             track_url = ""
@@ -1207,15 +1295,9 @@ class SpotifyMediaMonitor:
                         dur = float(c_dur_ms) / 1000.0
                         need_dur = False
                     if need_art and c_cov_url:
-                        import requests
-
-                        img_resp = requests.get(
-                            c_cov_url,
-                            headers={"User-Agent": "Mozilla/5.0"},
-                            timeout=6,
-                        )
-                        if img_resp.ok and img_resp.content:
-                            art = img_resp.content
+                        cov_bytes = _fetch_cover_bytes_cached(c_cov_url, timeout=5)
+                        if cov_bytes:
+                            art = cov_bytes
                             need_art = False
                 except Exception:
                     pass
@@ -1322,6 +1404,10 @@ class SpotifyMediaMonitor:
                         position_sec=self._est_position,
                     )
                 elif state.has_session:
+                    if state.thumbnail_bytes and not self._cached_art:
+                        self._cached_art = state.thumbnail_bytes
+                    if state.duration_sec > 0.1 and self._cached_duration <= 0.1:
+                        self._cached_duration = state.duration_sec
                     state = replace(
                         state,
                         artist=display_artist,
