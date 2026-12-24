@@ -1153,7 +1153,11 @@ class SpotifyMediaMonitor:
             try:
                 from core.spotify_resolver import resolve_artist_credits
 
-                fa, umap, turl = resolve_artist_credits(base_state.title, base_state.artist)
+                fa, umap, turl = resolve_artist_credits(
+                    base_state.title,
+                    base_state.artist,
+                    album_hint=base_state.album,
+                )
                 if fa:
                     full_artists = tuple(fa)
                 if umap:
@@ -1192,6 +1196,29 @@ class SpotifyMediaMonitor:
             dur: float = 0.0
             need_art = not base_state.thumbnail_bytes and not self._cached_art
             need_dur = base_state.duration_sec <= 0.1
+
+            # 0. Reuse exact metadata already collected by the artist catalog scan
+            if (need_art or need_dur) and track_url:
+                try:
+                    from core.spotify_resolver import get_cached_track_meta
+
+                    c_dur_ms, c_cov_url, _c_alb_url = get_cached_track_meta(track_url)
+                    if need_dur and c_dur_ms > 0:
+                        dur = float(c_dur_ms) / 1000.0
+                        need_dur = False
+                    if need_art and c_cov_url:
+                        import requests
+
+                        img_resp = requests.get(
+                            c_cov_url,
+                            headers={"User-Agent": "Mozilla/5.0"},
+                            timeout=6,
+                        )
+                        if img_resp.ok and img_resp.content:
+                            art = img_resp.content
+                            need_art = False
+                except Exception:
+                    pass
 
             # 1. Exact Spotify embed metadata (exact cover art + exact duration)
             if (need_art or need_dur) and track_url:
