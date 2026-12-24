@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 BIN_DIR = ROOT / "bin"
 REQUIREMENTS_FILE = ROOT / "requirements.txt"
 FFMPEG_URLS = [
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+    "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
 ]
 
 
