@@ -54,14 +54,18 @@ from core.spotify_media import (
     SpotifyTrackState,
     attach_window_to_taskbar,
     detach_window_from_taskbar,
+    get_player_mode,
     get_taskbar_hwnd,
     get_tray_notify_width,
     get_windows_taskbar_rect,
     is_attached_to_taskbar,
     is_foreground_fullscreen,
     keep_taskbar_overlay_on_top,
+    launch_spotify,
     open_spotify_artist,
+    seek_smtc_position,
     send_media_command,
+    set_player_mode,
     split_artist_credits,
 )
 from core.spotify_web_api import ApiResult, SpotifyWebApiClient
@@ -1543,6 +1547,18 @@ class SpotifyTaskbarWidget(QWidget):
         self._cache = self._cache_store.load()
         self._ctrl_scale = clamp_ctrl_scale(self._cache.ctrl_scale)
 
+        # now-playing-taskbar-widget feature flags
+        self._move_mode = False
+        self._dragging_widget = False
+        self._drag_start_global_x = 0.0
+        self._drag_start_offset_x = 12
+        self._player_mode = get_player_mode()
+        self._show_play = True
+        self._show_prev = True
+        self._show_next = True
+        self._scroll_once = False
+        self._show_launcher = False
+
         flags = (
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -1903,10 +1919,19 @@ class SpotifyTaskbarWidget(QWidget):
     def mousePressEvent(self, event) -> None:
         if (
             event.button() == Qt.LeftButton
+            and self._move_mode
+        ):
+            self._dragging_widget = True
+            self._drag_start_global_x = event.globalPosition().x()
+            self._drag_start_offset_x = self._offset_x
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        if (
+            event.button() == Qt.LeftButton
             and self._show_progress
             and self._display_dur_sec > 0.1
             and event.position().y() >= self.height() - self.PROGRESS_HIT_HEIGHT
-            and self._web_api.is_authenticated
         ):
             self._progress_dragging = True
             self._progress_hover_ratio = self._pos_to_seek_ratio(event.position().x())
@@ -1915,9 +1940,35 @@ class SpotifyTaskbarWidget(QWidget):
             self.update()
             event.accept()
             return
+        if (
+            event.button() == Qt.LeftButton
+            and self._show_launcher
+            and not self._track.has_session
+        ):
+            launch_spotify()
+            event.accept()
+            return
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging_widget:
+            dx = int(round(event.globalPosition().x() - self._drag_start_global_x))
+            if self._position == "right":
+                new_off = self._drag_start_offset_x - dx
+            else:
+                new_off = self._drag_start_offset_x + dx
+            self._offset_x = max(0, min(1400, new_off))
+            self._reposition_on_taskbar()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:
+        if self._dragging_widget and event.button() == Qt.LeftButton:
+            self._dragging_widget = False
+            self.setCursor(Qt.OpenHandCursor if self._move_mode else Qt.ArrowCursor)
+            event.accept()
+            return
         if self._progress_dragging and event.button() == Qt.LeftButton:
             self._progress_dragging = False
             ratio = self._pos_to_seek_ratio(event.position().x())
@@ -1925,12 +1976,34 @@ class SpotifyTaskbarWidget(QWidget):
             self._display_pos_sec = target_sec
             self._locks.set("position", target_sec, duration_sec=1.6)
             self._update_time_label()
-            self._run_web_async("seek", lambda: self._web_api.seek(int(target_sec * 1000)))
+            if self._web_api.is_authenticated:
+                self._run_web_async("seek", lambda: self._web_api.seek(int(target_sec * 1000)))
+            else:
+                threading.Thread(
+                    target=lambda: seek_smtc_position(target_sec),
+                    name="SMTCSeek",
+                    daemon=True,
+                ).start()
             self._monitor.force_refresh(delay_ms=500)
             self.update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta == 0:
+            super().wheelEvent(event)
+            return
+        step = 5 if delta > 0 else -5
+        if event.modifiers() & Qt.ShiftModifier:
+            # Shift + wheel adjusts widget brightness/opacity (20% - 100%)
+            self._opacity = max(20, min(100, self._opacity + step))
+            self.update()
+            QToolTip.showText(event.globalPosition().toPoint(), f"Brightness: {self._opacity}%", self)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def leaveEvent(self, event) -> None:
         if self._progress_hover and not self._progress_dragging:
@@ -2536,28 +2609,89 @@ class SpotifyTaskbarWidget(QWidget):
         umap = self._track.artist_url_map()
         if full_artists:
             for nm in full_artists:
-                act = menu.addAction(self._t("tb_open_artist", artist=nm))
-                artist_actions[act] = (nm, umap.get(nm, ""))
-            menu.addSeparator()
+                url = umap.get(nm, "")
+                if url and re.search(r"(?:spotify:artist:|/artist/)[A-Za-z0-9]{22}", url):
+                    act = menu.addAction(self._t("tb_open_artist", artist=nm))
+                    artist_actions[act] = (nm, url)
+            if artist_actions:
+                menu.addSeparator()
 
+        # Move / lock / reset position (from now-playing-taskbar-widget)
+        act_move = menu.addAction("Move widget (drag)")
+        act_move.setCheckable(True)
+        act_move.setChecked(self._move_mode)
+        act_reset_pos = menu.addAction("Reset to automatic position")
+        menu.addSeparator()
+
+        # Player submenu (Universal SMTC support)
+        player_menu = menu.addMenu("Player")
+        act_player_any = player_menu.addAction("Any player (Universal)")
+        act_player_any.setCheckable(True)
+        act_player_any.setChecked(self._player_mode == "any")
+        act_player_sp = player_menu.addAction("Spotify only")
+        act_player_sp.setCheckable(True)
+        act_player_sp.setChecked(self._player_mode != "any")
+
+        # Size presets submenu
+        size_menu = menu.addMenu("Size")
+        act_size_sm = size_menu.addAction("Small (0.8×)")
+        act_size_sm.setCheckable(True)
+        act_size_sm.setChecked(self._ctrl_scale < 0.9)
+        act_size_md = size_menu.addAction("Normal (1.0×)")
+        act_size_md.setCheckable(True)
+        act_size_md.setChecked(0.9 <= self._ctrl_scale <= 1.08)
+        act_size_lg = size_menu.addAction("Large (1.15×)")
+        act_size_lg.setCheckable(True)
+        act_size_lg.setChecked(self._ctrl_scale > 1.08)
+
+        # Brightness / Opacity submenu (20% - 100%)
+        bright_menu = menu.addMenu(f"Brightness ({self._opacity}%)")
+        bright_actions: dict[object, int] = {}
+        for pct in (100, 85, 70, 50, 35, 20):
+            ba = bright_menu.addAction(f"{pct}%")
+            ba.setCheckable(True)
+            ba.setChecked(abs(self._opacity - pct) <= 4)
+            bright_actions[ba] = pct
+
+        # Individual Buttons submenu
+        btn_menu = menu.addMenu("Buttons")
+        act_btn_prev = btn_menu.addAction("Previous")
+        act_btn_prev.setCheckable(True)
+        act_btn_prev.setChecked(self._show_prev)
+        act_btn_play = btn_menu.addAction("Play / Pause")
+        act_btn_play.setCheckable(True)
+        act_btn_play.setChecked(self._show_play)
+        act_btn_next = btn_menu.addAction("Next")
+        act_btn_next.setCheckable(True)
+        act_btn_next.setChecked(self._show_next)
+        btn_menu.addSeparator()
+        act_btn_thumb = btn_menu.addAction("Album art")
+        act_btn_thumb.setCheckable(True)
+        act_btn_thumb.setChecked(self._show_thumb)
+        act_btn_artist = btn_menu.addAction("Artist credits")
+        act_btn_artist.setCheckable(True)
+        act_btn_artist.setChecked(self._show_artist)
+        act_btn_prog = btn_menu.addAction("Progress bar")
+        act_btn_prog.setCheckable(True)
+        act_btn_prog.setChecked(self._show_progress)
+        act_eq = btn_menu.addAction("Equalizer bars")
+        act_eq.setCheckable(True)
+        act_eq.setChecked(self._show_eq)
+
+        menu.addSeparator()
         act_accent = menu.addAction("Dynamic Album-Art Accent")
         act_accent.setCheckable(True)
         act_accent.setChecked(self._dynamic_accent)
 
-        act_eq = menu.addAction("Show Equalizer Bars")
-        act_eq.setCheckable(True)
-        act_eq.setChecked(self._show_eq)
+        act_scroll_once = menu.addAction("Scroll title only once")
+        act_scroll_once.setCheckable(True)
+        act_scroll_once.setChecked(self._scroll_once)
+
+        act_launcher = menu.addAction("Show launcher when closed")
+        act_launcher.setCheckable(True)
+        act_launcher.setChecked(self._show_launcher)
 
         act_reset_split = menu.addAction("Reset Button Split Ratio")
-
-        act_connect = None
-        act_disconnect = None
-        if self._web_api.is_authenticated:
-            menu.addSeparator()
-            act_disconnect = menu.addAction("Disconnect Spotify Web API")
-        elif self._web_api.is_configured and not self._auth_in_progress:
-            menu.addSeparator()
-            act_connect = menu.addAction("Connect Spotify Account (Devices / Playlists)")
 
         menu.addSeparator()
         act_spotify = menu.addAction(self._t("tb_open_spotify"))
@@ -2590,6 +2724,53 @@ class SpotifyTaskbarWidget(QWidget):
         if chosen in artist_actions:
             nm, url = artist_actions[chosen]
             open_spotify_artist(nm, url, track_title=self._track.title)
+        elif chosen == act_move:
+            self._move_mode = act_move.isChecked()
+            self.setCursor(Qt.OpenHandCursor if self._move_mode else Qt.ArrowCursor)
+        elif chosen == act_reset_pos:
+            self._move_mode = False
+            self._offset_x = 12
+            self._position = "left"
+            self.setCursor(Qt.ArrowCursor)
+            self._reposition_on_taskbar()
+        elif chosen == act_player_any:
+            self._player_mode = "any"
+            set_player_mode("any")
+            self._monitor.force_refresh(delay_ms=100)
+        elif chosen == act_player_sp:
+            self._player_mode = "spotify"
+            set_player_mode("spotify")
+            self._monitor.force_refresh(delay_ms=100)
+        elif chosen == act_size_sm:
+            self._apply_ctrl_scale(0.8, persist=True)
+        elif chosen == act_size_md:
+            self._apply_ctrl_scale(1.0, persist=True)
+        elif chosen == act_size_lg:
+            self._apply_ctrl_scale(1.15, persist=True)
+        elif chosen in bright_actions:
+            self._opacity = bright_actions[chosen]
+            self.update()
+        elif chosen == act_btn_prev:
+            self._show_prev = act_btn_prev.isChecked()
+            self._btn_prev.setVisible(self._show_prev)
+        elif chosen == act_btn_play:
+            self._show_play = act_btn_play.isChecked()
+            self._btn_play.setVisible(self._show_play)
+        elif chosen == act_btn_next:
+            self._show_next = act_btn_next.isChecked()
+            self._btn_next.setVisible(self._show_next)
+        elif chosen == act_btn_thumb:
+            self._show_thumb = act_btn_thumb.isChecked()
+            self._art_badge.setVisible(self._show_thumb)
+        elif chosen == act_btn_artist:
+            self._show_artist = act_btn_artist.isChecked()
+            self._info.set_style_options(self._font_size, self._show_artist)
+        elif chosen == act_btn_prog:
+            self._show_progress = act_btn_prog.isChecked()
+            self.update()
+        elif chosen == act_eq:
+            self._show_eq = act_eq.isChecked()
+            self._eq_bars.setVisible(self._show_eq and self._track.has_session)
         elif chosen == act_accent:
             self.apply_options(
                 position=self._position,
@@ -2604,22 +2785,15 @@ class SpotifyTaskbarWidget(QWidget):
                 auto_hide=self._auto_hide,
                 dynamic_accent=act_accent.isChecked(),
             )
-        elif chosen == act_eq:
-            self._show_eq = act_eq.isChecked()
-            self._eq_bars.setVisible(self._show_eq and self._track.has_session)
+        elif chosen == act_scroll_once:
+            self._scroll_once = act_scroll_once.isChecked()
+        elif chosen == act_launcher:
+            self._show_launcher = act_launcher.isChecked()
+            self.update()
         elif chosen == act_reset_split:
             self._apply_ctrl_scale(1.0, persist=True)
-        elif act_connect is not None and chosen == act_connect:
-            self._auth_in_progress = True
-            self._run_web_async("auth", self._web_api.authorize)
-        elif act_disconnect is not None and chosen == act_disconnect:
-            self._web_api.logout()
-            self._web_poll_timer.stop()
-            self._device_popup.close()
-            self._playlist_popup.close()
-            self._sync_extra_controls_visibility()
         elif chosen == act_spotify:
-            send_media_command("focus_spotify")
+            launch_spotify()
         elif chosen == act_app:
             self.open_app_requested.emit()
         elif chosen == act_disable:
