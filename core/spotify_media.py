@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import subprocess
@@ -126,9 +127,8 @@ def open_spotify_artist(
         target_uri = f"spotify:artist:{aid}"
         fallback_url = f"https://open.spotify.com/artist/{aid}"
     elif artist_name and artist_name.strip().lower() not in ("spotify", ""):
-        encoded = quote(artist_name.strip())
-        target_uri = f"spotify:search:{encoded}"
-        fallback_url = f"https://open.spotify.com/search/{encoded}"
+        # Read-only for artists without a resolved direct Spotify URI (never fall back to search)
+        return False
     else:
         target_uri = "spotify:"
         fallback_url = "https://open.spotify.com/"
@@ -154,11 +154,12 @@ def open_spotify_artist(
             return False
 
 
-def _find_spotify_windows() -> list[tuple[int, str]]:
-    """Return list of (hwnd, window_title) for visible Spotify desktop windows."""
+def _find_spotify_windows(include_hidden: bool = False) -> list[tuple[int, str]]:
+    """Return list of (hwnd, window_title) for Spotify desktop windows."""
     if sys.platform != "win32":
         return []
     results: list[tuple[int, str]] = []
+    hidden_results: list[tuple[int, str]] = []
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -192,7 +193,8 @@ def _find_spotify_windows() -> list[tuple[int, str]]:
 
         def callback(hwnd, _lparam):
             try:
-                if not user32.IsWindowVisible(hwnd):
+                is_vis = bool(user32.IsWindowVisible(hwnd))
+                if not is_vis and not include_hidden:
                     return True
                 length = user32.GetWindowTextLengthW(hwnd)
                 if length <= 0:
@@ -217,7 +219,10 @@ def _find_spotify_windows() -> list[tuple[int, str]]:
                 user32.GetWindowTextW(hwnd, title_buf, length + 1)
                 title = (title_buf.value or "").strip()
                 if title:
-                    results.append((int(hwnd), title))
+                    if is_vis:
+                        results.append((int(hwnd), title))
+                    elif include_hidden:
+                        hidden_results.append((int(hwnd), title))
             except Exception:
                 pass
             return True
@@ -226,7 +231,7 @@ def _find_spotify_windows() -> list[tuple[int, str]]:
         user32.EnumWindows(cb, 0)
     except Exception:
         return []
-    return results
+    return results if results else hidden_results
 
 
 def _parse_spotify_window_title(raw_title: str) -> tuple[str, str, bool]:
@@ -241,7 +246,7 @@ def _parse_spotify_window_title(raw_title: str) -> tuple[str, str, bool]:
 
 
 def _query_window_state() -> SpotifyTrackState:
-    windows = _find_spotify_windows()
+    windows = _find_spotify_windows(include_hidden=True)
     if not windows:
         return SpotifyTrackState(source="none")
     for _hwnd, raw_title in windows:
@@ -338,6 +343,191 @@ def _try_query_winsdk_smtc() -> SpotifyTrackState | None:
         return None
 
 
+_COVER_URL_CACHE_LOCK = threading.Lock()
+_COVER_URL_CACHE: dict[str, bytes] = {}
+_COVER_URL_CACHE_MAX = 160
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def _http_get(url: str, **kwargs):
+    """GET with a shared requests.Session for HTTP keep-alive connection reuse."""
+    global _HTTP_SESSION
+    import requests
+
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            _HTTP_SESSION = requests.Session()
+        sess = _HTTP_SESSION
+    return sess.get(url, **kwargs)
+
+
+def _fetch_cover_bytes_cached(cover_url: str, timeout: int = 5) -> bytes | None:
+    """Download cover image bytes with in-memory URL caching (0ms for same-album tracks)."""
+    u = (cover_url or "").strip()
+    if not u:
+        return None
+    with _COVER_URL_CACHE_LOCK:
+        cached = _COVER_URL_CACHE.get(u)
+        if cached:
+            return cached
+    try:
+        resp = _http_get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+        if resp.ok and resp.content:
+            data = resp.content
+            with _COVER_URL_CACHE_LOCK:
+                if len(_COVER_URL_CACHE) >= _COVER_URL_CACHE_MAX:
+                    oldest = next(iter(_COVER_URL_CACHE))
+                    _COVER_URL_CACHE.pop(oldest, None)
+                _COVER_URL_CACHE[u] = data
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def _norm_meta_text(text: str) -> str:
+    """Normalize track/artist text for loose exact-match comparison."""
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _fetch_spotify_embed_track_meta(track_url: str) -> tuple[bytes | None, float]:
+    """Fetch exact cover artwork bytes and duration (seconds) from Spotify's embed track page."""
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if not m:
+        return None, 0.0
+    tid = m.group(1)
+    art_bytes: bytes | None = None
+    duration_sec: float = 0.0
+    try:
+        import requests
+
+        resp = requests.get(
+            f"https://open.spotify.com/embed/track/{tid}",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=6,
+        )
+        if not resp.ok:
+            return None, 0.0
+        nm = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', resp.text, re.S)
+        if not nm:
+            return None, 0.0
+        data = json.loads(nm.group(1))
+        entity = (
+            data.get("props", {})
+            .get("pageProps", {})
+            .get("state", {})
+            .get("data", {})
+            .get("entity", {})
+        )
+        if not isinstance(entity, dict):
+            return None, 0.0
+        raw_ms = entity.get("duration")
+        if raw_ms:
+            try:
+                duration_sec = max(0.0, float(raw_ms) / 1000.0)
+            except (TypeError, ValueError):
+                duration_sec = 0.0
+
+        thumb_url = ""
+        imgs = (entity.get("visualIdentity") or {}).get("image") or []
+        if imgs and isinstance(imgs[0], dict):
+            thumb_url = str(imgs[0].get("url") or "").strip()
+        if not thumb_url:
+            sources = (entity.get("coverArt") or {}).get("sources") or []
+            if sources and isinstance(sources[0], dict):
+                thumb_url = str(sources[0].get("url") or "").strip()
+        if thumb_url:
+            art_bytes = _fetch_cover_bytes_cached(thumb_url, timeout=5)
+    except Exception:
+        pass
+    return art_bytes, duration_sec
+
+
+def _fetch_spotify_oembed_art(track_url: str) -> bytes | None:
+    """Fetch the exact cover artwork for a resolved Spotify track URL via oEmbed."""
+    m = re.search(r"(?:spotify:track:|/track/)([A-Za-z0-9]{22})", (track_url or "").strip())
+    if not m:
+        return None
+    canonical = f"https://open.spotify.com/track/{m.group(1)}"
+    try:
+        import requests
+
+        resp = requests.get(
+            "https://open.spotify.com/oembed",
+            params={"url": canonical},
+            headers={"User-Agent": "Spotube/1.5"},
+            timeout=5,
+        )
+        if not resp.ok:
+            return None
+        thumb_url = str((resp.json() or {}).get("thumbnail_url") or "").strip()
+        if not thumb_url:
+            return None
+        img_resp = requests.get(
+            thumb_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6,
+        )
+        if img_resp.ok and img_resp.content:
+            return img_resp.content
+    except Exception:
+        return None
+    return None
+
+
+def _pick_best_itunes_match(results: list[dict], title: str, artist: str) -> dict | None:
+    """Pick the iTunes result that actually matches both track title and artist."""
+    target_t = _norm_meta_text(title)
+    target_a = _norm_meta_text(artist)
+    if not target_t:
+        return None
+
+    best: dict | None = None
+    best_score = -1
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        cand_t = _norm_meta_text(str(item.get("trackName") or ""))
+        cand_a = _norm_meta_text(str(item.get("artistName") or ""))
+        if not cand_t:
+            continue
+
+        # Require a real title match — never blindly accept a different song
+        if cand_t == target_t:
+            t_score = 10
+        elif target_t in cand_t or cand_t in target_t:
+            # Penalize cover/instrumental/sped-up mismatches unless requested
+            if any(
+                tag in cand_t and tag not in target_t
+                for tag in ("instrumental", "sped up", "slowed", "remix", "karaoke", "cover")
+            ):
+                continue
+            t_score = 5
+        else:
+            continue
+
+        a_score = 0
+        if target_a:
+            if target_a == cand_a:
+                a_score = 10
+            elif target_a in cand_a or cand_a in target_a:
+                a_score = 6
+            else:
+                first_tok = target_a.split()[0]
+                if len(first_tok) >= 3 and first_tok in cand_a.split():
+                    a_score = 3
+                else:
+                    # Wrong artist (e.g., cover version)
+                    continue
+
+        score = t_score + a_score
+        if score > best_score:
+            best_score = score
+            best = item
+    return best
+
+
 def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
     """Fetch album cover thumbnail bytes and duration (seconds) via iTunes Search API (no auth)."""
     t = (title or "").strip()
@@ -359,21 +549,21 @@ def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
         query = f"{a} {t}".strip() if a else t
         resp = requests.get(
             "https://itunes.apple.com/search",
-            params={"term": query, "entity": "song", "limit": "1"},
+            params={"term": query, "entity": "song", "limit": "10"},
             timeout=5,
         )
         if resp.ok:
             data = resp.json()
             results = data.get("results") or []
-            if results:
-                first = results[0]
-                raw_ms = first.get("trackTimeMillis")
+            matched = _pick_best_itunes_match(results, t, a)
+            if matched is not None:
+                raw_ms = matched.get("trackTimeMillis")
                 if raw_ms:
                     try:
                         duration_sec = max(0.0, float(raw_ms) / 1000.0)
                     except (TypeError, ValueError):
                         duration_sec = 0.0
-                art_url = str(first.get("artworkUrl100") or "").strip()
+                art_url = str(matched.get("artworkUrl100") or "").strip()
                 if art_url:
                     art_url = art_url.replace("100x100bb", "300x300bb")
                     img_resp = requests.get(art_url, timeout=6)
@@ -389,6 +579,108 @@ def fetch_track_metadata(title: str, artist: str) -> tuple[bytes | None, float]:
             _ART_CACHE.pop(oldest_key, None)
         _ART_CACHE[cache_key] = result
     return result
+
+
+def fetch_deezer_track_metadata(
+    title: str, artist: str
+) -> tuple[bytes | None, float, tuple[str, ...]]:
+    """Fetch album art bytes, duration (sec), and full artist credits from Deezer public API."""
+    t = (title or "").strip()
+    a = (artist or "").strip()
+    if not t or t.lower() in ("paused", "spotify", "not playing"):
+        return None, 0.0, ()
+    if a.lower() == "spotify":
+        a = ""
+    norm_t = _norm_meta_text(t)
+    norm_a = _norm_meta_text(a)
+    if not norm_t:
+        return None, 0.0, ()
+
+    art_bytes: bytes | None = None
+    duration_sec = 0.0
+    full_credits: tuple[str, ...] = ()
+
+    try:
+        query = f"{t} {a}".strip() if a else t
+        resp = _http_get(
+            "https://api.deezer.com/search",
+            params={"q": query, "limit": "8"},
+            timeout=5,
+        )
+        if not resp.ok:
+            return None, 0.0, ()
+        items = (resp.json() or {}).get("data") or []
+        best: dict | None = None
+        best_score = -1
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cand_t = _norm_meta_text(str(item.get("title") or ""))
+            cand_a = _norm_meta_text(str((item.get("artist") or {}).get("name") or ""))
+            if not cand_t:
+                continue
+            if cand_t == norm_t:
+                t_sc = 12
+            elif norm_t in cand_t or cand_t in norm_t:
+                t_sc = 5
+            else:
+                continue
+            a_sc = 0
+            if norm_a:
+                if cand_a == norm_a:
+                    a_sc = 10
+                elif norm_a in cand_a or cand_a in norm_a:
+                    a_sc = 6
+                else:
+                    tok = norm_a.split()[0]
+                    if len(tok) >= 3 and tok in cand_a.split():
+                        a_sc = 3
+                    else:
+                        continue
+            # Prefer exact variant match (e.g. Ultra Slowed vs Slowed)
+            sc = t_sc + a_sc
+            if sc > best_score:
+                best_score = sc
+                best = item
+
+        if best is None:
+            return None, 0.0, ()
+
+        try:
+            duration_sec = max(0.0, float(best.get("duration") or 0.0))
+        except (TypeError, ValueError):
+            duration_sec = 0.0
+
+        cover_url = str(
+            (best.get("album") or {}).get("cover_medium")
+            or (best.get("album") or {}).get("cover")
+            or ""
+        ).strip()
+        if cover_url:
+            art_bytes = _fetch_cover_bytes_cached(cover_url, timeout=5)
+
+        tid = best.get("id")
+        if tid:
+            try:
+                t_resp = _http_get(f"https://api.deezer.com/track/{tid}", timeout=5)
+                if t_resp.ok:
+                    tdata = t_resp.json() or {}
+                    raw_contribs = tdata.get("contributors") or []
+                    seen: set[str] = set()
+                    names: list[str] = []
+                    for c in raw_contribs:
+                        nm = str((c or {}).get("name") or "").strip()
+                        if nm and nm.lower() not in seen:
+                            seen.add(nm.lower())
+                            names.append(nm)
+                    if names:
+                        full_credits = tuple(names)
+            except Exception:
+                pass
+    except Exception:
+        return None, 0.0, ()
+
+    return art_bytes, duration_sec, full_credits
 
 
 def fetch_album_art_bytes(title: str, artist: str) -> bytes | None:
@@ -425,6 +717,9 @@ function Await($WinRtTask, $ResultType) {
 }
 $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$lastThumbKey = ""
+$lastThumbSig = ""
+$lastThumbEmpty = $true
 while ($null -ne [Console]::In.ReadLine()) {
     try {
         $target = $null
@@ -442,6 +737,9 @@ while ($null -ne [Console]::In.ReadLine()) {
             }
         }
         if ($null -eq $target) {
+            $lastThumbKey = ""
+            $lastThumbSig = ""
+            $lastThumbEmpty = $true
             [Console]::Out.WriteLine('{"has_session":false}')
             [Console]::Out.Flush()
             continue
@@ -451,6 +749,9 @@ while ($null -ne [Console]::In.ReadLine()) {
         $props = Await ($target.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
         $status = if ($pb) { "$($pb.PlaybackStatus)" } else { "" }
         $isPlaying = ($status -eq 'Playing')
+        $title = if ($props -and $props.Title) { [string]$props.Title } else { "" }
+        $artist = if ($props -and $props.Artist) { [string]$props.Artist } else { "" }
+        $album = if ($props -and $props.AlbumTitle) { [string]$props.AlbumTitle } else { "" }
         $pos = if ($tl -and $tl.Position) { [double]$tl.Position.TotalSeconds } else { 0.0 }
         $dur = if ($tl -and $tl.EndTime) { [double]$tl.EndTime.TotalSeconds } else { 0.0 }
         if ($isPlaying -and $tl -and $tl.LastUpdatedTime) {
@@ -461,14 +762,49 @@ while ($null -ne [Console]::In.ReadLine()) {
         }
         if ($dur -gt 0 -and $pos -gt $dur) { $pos = $dur }
         if ($pos -lt 0) { $pos = 0.0 }
+        $thumbKey = "$title|$artist|$album"
+        $thumbB64 = ""
+        if (($thumbKey -ne $lastThumbKey -or $lastThumbEmpty) -and $props -and $props.Thumbnail) {
+            $tstream = $null
+            $netStream = $null
+            $ms = $null
+            try {
+                $tstream = Await ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
+                if ($tstream -and $tstream.Size -gt 0 -and $tstream.Size -lt 2097152) {
+                    $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($tstream)
+                    $ms = New-Object System.IO.MemoryStream
+                    $netStream.CopyTo($ms)
+                    $bytes = $ms.ToArray()
+                    $sig = "$($bytes.Length):$(if($bytes.Length -gt 0){$bytes[0]}else{0}):$(if($bytes.Length -gt 1){$bytes[$bytes.Length-1]}else{0})"
+                    if ($bytes.Length -gt 64 -and ($thumbKey -ne $lastThumbKey -or $sig -ne $lastThumbSig -or $lastThumbEmpty)) {
+                        $thumbB64 = [Convert]::ToBase64String($bytes)
+                        $lastThumbSig = $sig
+                        $lastThumbKey = $thumbKey
+                        $lastThumbEmpty = $false
+                    } elseif ($bytes.Length -le 64) {
+                        $lastThumbEmpty = $true
+                    }
+                } else {
+                    $lastThumbEmpty = $true
+                }
+            } catch {
+                $thumbB64 = ""
+                $lastThumbEmpty = $true
+            } finally {
+                if ($ms) { $ms.Dispose() }
+                if ($netStream) { $netStream.Dispose() }
+                if ($tstream) { $tstream.Dispose() }
+            }
+        }
         $obj = @{
             has_session = $true
-            title = if ($props -and $props.Title) { [string]$props.Title } else { "" }
-            artist = if ($props -and $props.Artist) { [string]$props.Artist } else { "" }
-            album = if ($props -and $props.AlbumTitle) { [string]$props.AlbumTitle } else { "" }
+            title = $title
+            artist = $artist
+            album = $album
             is_playing = $isPlaying
             pos = [Math]::Round($pos, 3)
             dur = [Math]::Round($dur, 3)
+            thumb_b64 = $thumbB64
         }
         [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
         [Console]::Out.Flush()
@@ -487,6 +823,8 @@ class _PsSmtcBridge:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._failed_until: float = 0.0
+        self._last_thumb_key: tuple[str, str, str] = ("", "", "")
+        self._last_thumb_bytes: bytes | None = None
 
     def _ensure_proc(self) -> subprocess.Popen[str] | None:
         if self._proc is not None and self._proc.poll() is None:
@@ -514,6 +852,8 @@ class _PsSmtcBridge:
                 bufsize=1,
                 creationflags=creationflags,
             )
+            self._last_thumb_key = ("", "", "")
+            self._last_thumb_bytes = None
             return self._proc
         except Exception:
             self._proc = None
@@ -531,12 +871,14 @@ class _PsSmtcBridge:
                 line = proc.stdout.readline()
                 if not line:
                     self._terminate_locked()
-                    self._failed_until = time.monotonic() + 10.0
+                    self._failed_until = time.monotonic() + 2.0
                     return None
                 data = json.loads(line.strip())
                 if data.get("error"):
                     return None
                 if not data.get("has_session"):
+                    self._last_thumb_key = ("", "", "")
+                    self._last_thumb_bytes = None
                     return SpotifyTrackState(has_session=False, source="smtc")
                 is_playing = bool(data.get("is_playing"))
                 title = str(data.get("title") or "").strip()
@@ -544,6 +886,17 @@ class _PsSmtcBridge:
                 album = str(data.get("album") or "").strip()
                 pos = max(0.0, float(data.get("pos") or 0.0))
                 dur = max(0.0, float(data.get("dur") or 0.0))
+                tkey = (title.lower(), artist.lower(), album.lower())
+                thumb_b64 = str(data.get("thumb_b64") or "").strip()
+                if thumb_b64:
+                    try:
+                        self._last_thumb_bytes = base64.b64decode(thumb_b64)
+                        self._last_thumb_key = tkey
+                    except Exception:
+                        pass
+                elif tkey != self._last_thumb_key:
+                    self._last_thumb_key = tkey
+                    self._last_thumb_bytes = None
                 return SpotifyTrackState(
                     title=title or ("Paused" if not is_playing else "Spotify"),
                     artist=artist or "Spotify",
@@ -552,11 +905,12 @@ class _PsSmtcBridge:
                     has_session=True,
                     position_sec=pos,
                     duration_sec=dur,
+                    thumbnail_bytes=self._last_thumb_bytes,
                     source="smtc",
                 )
             except Exception:
                 self._terminate_locked()
-                self._failed_until = time.monotonic() + 10.0
+                self._failed_until = time.monotonic() + 2.0
                 return None
 
     def _terminate_locked(self) -> None:
@@ -956,14 +1310,49 @@ class SpotifyMediaMonitor:
         key = (base_state.title.lower(), base_state.artist.lower())
 
         def _worker() -> None:
-            art, dur = fetch_track_metadata(base_state.title, base_state.artist)
+            # Fast parallel art preview: if SMTC has no thumbnail, query validated iTunes
+            # concurrently so exact matches (e.g. singles) appear within ~200ms while Spotify resolves.
+            if not base_state.thumbnail_bytes and not self._cached_art:
+                def _fast_itunes() -> None:
+                    it_art, it_dur = fetch_track_metadata(base_state.title, base_state.artist)
+                    if self._stop_event.is_set() or key != self._last_track_key:
+                        return
+                    changed = False
+                    if it_art is not None and not self._cached_art:
+                        self._cached_art = it_art
+                        changed = True
+                    if it_dur > 0.0 and base_state.duration_sec <= 0.1 and self._cached_duration <= 0.1:
+                        self._cached_duration = it_dur
+                        changed = True
+                    if changed:
+                        effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
+                        display_artist = ", ".join(effective_artists) if effective_artists else base_state.artist
+                        fast_state = replace(
+                            base_state,
+                            artist=display_artist,
+                            artists=effective_artists,
+                            artist_urls=self._cached_artist_urls,
+                            track_url=self._cached_track_url,
+                            thumbnail_bytes=base_state.thumbnail_bytes or self._cached_art,
+                            duration_sec=base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration,
+                            position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
+                        )
+                        self._last_state = fast_state
+                        self._callback(fast_state)
+
+                threading.Thread(target=_fast_itunes, name="SpotifyFastArt", daemon=True).start()
+
             full_artists: tuple[str, ...] = ()
             artist_url_pairs: tuple[tuple[str, str], ...] = ()
             track_url = ""
             try:
                 from core.spotify_resolver import resolve_artist_credits
 
-                fa, umap, turl = resolve_artist_credits(base_state.title, base_state.artist)
+                fa, umap, turl = resolve_artist_credits(
+                    base_state.title,
+                    base_state.artist,
+                    album_hint=base_state.album,
+                )
                 if fa:
                     full_artists = tuple(fa)
                 if umap:
@@ -975,16 +1364,99 @@ class SpotifyMediaMonitor:
 
             if self._stop_event.is_set() or key != self._last_track_key:
                 return
-            if art is not None:
-                self._cached_art = art
-            if dur > 0.0 and base_state.duration_sec <= 0.1:
-                self._cached_duration = dur
             if full_artists:
                 self._cached_artists = full_artists
             if artist_url_pairs:
                 self._cached_artist_urls = artist_url_pairs
             if track_url:
                 self._cached_track_url = track_url
+
+            if full_artists or artist_url_pairs or track_url:
+                effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
+                display_artist = ", ".join(effective_artists) if effective_artists else base_state.artist
+                quick_state = replace(
+                    base_state,
+                    artist=display_artist,
+                    artists=effective_artists,
+                    artist_urls=self._cached_artist_urls,
+                    track_url=self._cached_track_url,
+                    thumbnail_bytes=base_state.thumbnail_bytes or self._cached_art,
+                    duration_sec=base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration,
+                    position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
+                )
+                self._last_state = quick_state
+                self._callback(quick_state)
+
+            art: bytes | None = None
+            dur: float = 0.0
+            need_art = not base_state.thumbnail_bytes and not self._cached_art
+            need_dur = base_state.duration_sec <= 0.1
+
+            # 0. Reuse exact metadata already collected by the artist catalog scan
+            if (need_art or need_dur) and track_url:
+                try:
+                    from core.spotify_resolver import get_cached_track_meta
+
+                    c_dur_ms, c_cov_url, _c_alb_url = get_cached_track_meta(track_url)
+                    if need_dur and c_dur_ms > 0:
+                        dur = float(c_dur_ms) / 1000.0
+                        need_dur = False
+                    if need_art and c_cov_url:
+                        cov_bytes = _fetch_cover_bytes_cached(c_cov_url, timeout=5)
+                        if cov_bytes:
+                            art = cov_bytes
+                            need_art = False
+                except Exception:
+                    pass
+
+            # 1. Exact Spotify embed metadata (exact cover art + exact duration)
+            if (need_art or need_dur) and track_url:
+                em_art, em_dur = _fetch_spotify_embed_track_meta(track_url)
+                if need_art and em_art is not None:
+                    art = em_art
+                    need_art = False
+                if need_dur and em_dur > 0.0:
+                    dur = em_dur
+                    need_dur = False
+
+            # 2. Spotify oEmbed artwork backup if embed had no image
+            if need_art and track_url:
+                sp_art = _fetch_spotify_oembed_art(track_url)
+                if sp_art is not None:
+                    art = sp_art
+                    need_art = False
+
+            # 3. Validated iTunes fallback only if art or duration is still missing
+            if need_art or need_dur:
+                it_art, it_dur = fetch_track_metadata(base_state.title, base_state.artist)
+                if need_art and it_art is not None:
+                    art = it_art
+                    need_art = False
+                if need_dur and it_dur > 0.0:
+                    dur = it_dur
+                    need_dur = False
+
+            # 4. Deezer public API fallback (great for phonk/underground tracks missing from iTunes/Wikidata!)
+            # Provides exact album art, duration, AND full credited artist list.
+            need_more_credits = len(self._cached_artists) <= 1
+            if need_art or need_dur or need_more_credits:
+                dz_art, dz_dur, dz_credits = fetch_deezer_track_metadata(base_state.title, base_state.artist)
+                if need_art and dz_art is not None:
+                    art = dz_art
+                    need_art = False
+                if need_dur and dz_dur > 0.0:
+                    dur = dz_dur
+                    need_dur = False
+                if dz_credits and len(dz_credits) > len(self._cached_artists):
+                    self._cached_artists = dz_credits
+
+            if self._stop_event.is_set() or key != self._last_track_key:
+                return
+            # Never overwrite exact Spotify SMTC artwork with third-party fallback art
+            if art is not None and not base_state.thumbnail_bytes and not self._cached_art:
+                self._cached_art = art
+            if dur > 0.0 and base_state.duration_sec <= 0.1:
+                self._cached_duration = dur
 
             effective_dur = base_state.duration_sec if base_state.duration_sec > 0.1 else self._cached_duration
             effective_artists = self._cached_artists or split_artist_credits(base_state.artist)
@@ -995,12 +1467,21 @@ class SpotifyMediaMonitor:
                 artists=effective_artists,
                 artist_urls=self._cached_artist_urls,
                 track_url=self._cached_track_url,
-                thumbnail_bytes=self._cached_art or base_state.thumbnail_bytes,
+                thumbnail_bytes=base_state.thumbnail_bytes or self._cached_art,
                 duration_sec=effective_dur,
                 position_sec=base_state.position_sec if base_state.source == "smtc" else self._est_position,
             )
             self._last_state = updated
             self._callback(updated)
+
+            # Warm the Single/Album URL cache in the background without blocking art/duration
+            if track_url:
+                try:
+                    from core.spotify_resolver import resolve_track_album_url
+
+                    resolve_track_album_url(track_url)
+                except Exception:
+                    pass
 
         t = threading.Thread(target=_worker, name="SpotifyMetaFetcher", daemon=True)
         self._art_thread = t
@@ -1046,6 +1527,10 @@ class SpotifyMediaMonitor:
                         position_sec=self._est_position,
                     )
                 elif state.has_session:
+                    if state.thumbnail_bytes and not self._cached_art:
+                        self._cached_art = state.thumbnail_bytes
+                    if state.duration_sec > 0.1 and self._cached_duration <= 0.1:
+                        self._cached_duration = state.duration_sec
                     state = replace(
                         state,
                         artist=display_artist,
