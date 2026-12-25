@@ -1211,23 +1211,53 @@ def is_foreground_fullscreen() -> bool:
         fg_rect = wintypes.RECT()
         if not user32.GetWindowRect(fg, ctypes.byref(fg_rect)):
             return False
-        scr_w = int(user32.GetSystemMetrics(0))
-        scr_h = int(user32.GetSystemMetrics(1))
-        # Must cover the full screen edge-to-edge (and actually cover the taskbar area)
+        # Multi-monitor fix: compare against the monitor containing the foreground window,
+        # not just primary screen metrics (GetSystemMetrics 0/1).
+        mon_l, mon_t, mon_r, mon_b = _get_monitor_rect_for_hwnd(fg)
         covers_screen = (
-            fg_rect.left <= 0
-            and fg_rect.top <= 0
-            and fg_rect.right >= scr_w
-            and fg_rect.bottom >= scr_h
+            fg_rect.left <= mon_l
+            and fg_rect.top <= mon_t
+            and fg_rect.right >= mon_r
+            and fg_rect.bottom >= mon_b
         )
         if not covers_screen:
             return False
         # Extra guard: ignore maximized windows whose border bleed extends past screen bounds
-        if (style & WS_CAPTION) == WS_CAPTION and fg_rect.bottom <= scr_h:
+        if (style & WS_CAPTION) == WS_CAPTION and fg_rect.bottom <= mon_b:
             return False
         return True
     except Exception:
         return False
+
+
+def _get_monitor_rect_for_hwnd(hwnd: int) -> tuple[int, int, int, int]:
+    """Return physical bounds (left, top, right, bottom) of the monitor hosting hwnd."""
+    user32 = ctypes.windll.user32
+    try:
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)  # MONITOR_DEFAULTTONEAREST
+        if hmon:
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                r = info.rcMonitor
+                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    scr_w = int(user32.GetSystemMetrics(0))
+    scr_h = int(user32.GetSystemMetrics(1))
+    return (0, 0, scr_w, scr_h)
 
 
 def keep_taskbar_overlay_on_top(hwnd: int, x: int, y: int, w: int, h: int) -> None:
@@ -1270,11 +1300,21 @@ class SpotifyMediaMonitor:
     def __init__(
         self,
         callback: Callable[[SpotifyTrackState], None],
-        interval_sec: float = 1.0,
+        interval_sec: float = 0.5,
+        *,
+        idle_interval_sec: float = 1.5,
+        hidden_interval_sec: float = 4.0,
     ) -> None:
         self._callback = callback
-        self._interval = max(0.4, float(interval_sec))
+        self._interval = max(0.25, float(interval_sec))
+        self._active_interval = self._interval
+        self._idle_interval = max(self._active_interval, float(idle_interval_sec))
+        self._hidden_interval = max(self._idle_interval, float(hidden_interval_sec))
+        self._is_visible = True
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._refresh_lock = threading.Lock()
+        self._next_refresh_at = 0.0
         self._thread: threading.Thread | None = None
         self._last_state: SpotifyTrackState | None = None
         self._last_track_key: tuple[str, str] = ("", "")
@@ -1287,10 +1327,54 @@ class SpotifyMediaMonitor:
         self._est_position: float = 0.0
         self._last_tick_mono: float = time.monotonic()
 
+    def set_visible(self, visible: bool) -> None:
+        """Hint whether the widget is currently visible so polling backs off when hidden."""
+        vis = bool(visible)
+        if self._is_visible != vis:
+            self._is_visible = vis
+            if vis:
+                self._wake_event.set()
+
+    def set_interval(self, active_sec: float, idle_sec: float | None = None, hidden_sec: float | None = None) -> None:
+        self._active_interval = max(0.25, float(active_sec))
+        self._interval = self._active_interval
+        if idle_sec is not None:
+            self._idle_interval = max(self._active_interval, float(idle_sec))
+        if hidden_sec is not None:
+            self._hidden_interval = max(self._idle_interval, float(hidden_sec))
+        self._wake_event.set()
+
+    def force_refresh(self, delay_ms: int = 0) -> None:
+        """Wake the monitor thread immediately or after delay_ms (e.g. after Play/Next/Prev)."""
+        delay_sec = max(0.0, float(delay_ms) / 1000.0)
+        if delay_sec <= 0.0:
+            self._wake_event.set()
+            return
+        with self._refresh_lock:
+            target = time.monotonic() + delay_sec
+            if self._next_refresh_at <= 0.0 or target < self._next_refresh_at:
+                self._next_refresh_at = target
+        self._wake_event.set()
+
+    def _current_wait_interval(self) -> float:
+        with self._refresh_lock:
+            if self._next_refresh_at > 0.0:
+                remaining = self._next_refresh_at - time.monotonic()
+                if remaining <= 0.02:
+                    self._next_refresh_at = 0.0
+                    return 0.0
+                return min(remaining, self._active_interval)
+        if not self._is_visible:
+            return self._hidden_interval
+        if self._last_state is not None and self._last_state.is_playing:
+            return self._active_interval
+        return self._idle_interval
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._last_tick_mono = time.monotonic()
         self._thread = threading.Thread(
             target=self._run,
@@ -1301,6 +1385,7 @@ class SpotifyMediaMonitor:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
@@ -1545,4 +1630,7 @@ class SpotifyMediaMonitor:
                     self._callback(state)
             except Exception:
                 pass
-            self._stop_event.wait(self._interval)
+            wait_sec = self._current_wait_interval()
+            if wait_sec > 0.0:
+                self._wake_event.wait(wait_sec)
+            self._wake_event.clear()
