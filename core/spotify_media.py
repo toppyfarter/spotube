@@ -689,16 +689,32 @@ def fetch_album_art_bytes(title: str, artist: str) -> bytes | None:
     return art
 
 
+_PLAYER_MODE = "spotify"  # "spotify" | "any"
+
+
+def set_player_mode(mode: str) -> None:
+    """Switch SMTC tracking between 'spotify' (locked) and 'any' (universal player)."""
+    global _PLAYER_MODE
+    _PLAYER_MODE = "any" if mode == "any" else "spotify"
+
+
+def get_player_mode() -> str:
+    return _PLAYER_MODE
+
+
 def get_spotify_track_state() -> SpotifyTrackState:
-    """Return current Spotify playback state using SMTC if available, else Win32 title."""
+    """Return current media playback state using SMTC if available, else Win32 Spotify title."""
     if sys.platform != "win32":
         return SpotifyTrackState(source="none")
-    smtc = _try_query_winsdk_smtc()
-    if smtc is not None:
-        return smtc
-    ps_smtc = _query_ps_smtc()
+    if _PLAYER_MODE != "any":
+        smtc = _try_query_winsdk_smtc()
+        if smtc is not None:
+            return smtc
+    ps_smtc = _query_ps_smtc(player_mode=_PLAYER_MODE)
     if ps_smtc is not None:
         return ps_smtc
+    if _PLAYER_MODE == "any":
+        return SpotifyTrackState(has_session=False, source="none")
     return _query_window_state()
 
 
@@ -720,8 +736,21 @@ $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMa
 $lastThumbKey = ""
 $lastThumbSig = ""
 $lastThumbEmpty = $true
-while ($null -ne [Console]::In.ReadLine()) {
+while ($null -ne ($cmd = [Console]::In.ReadLine())) {
     try {
+        if ($cmd.StartsWith('SEEK:')) {
+            $posTicks = [int64]($cmd.Substring(5))
+            $seekTarget = $null
+            $cur = $mgr.GetCurrentSession()
+            if ($null -ne $cur) { $seekTarget = $cur }
+            if ($null -ne $seekTarget) {
+                $null = Await ($seekTarget.TryChangePlaybackPositionAsync($posTicks)) ([bool])
+            }
+            [Console]::Out.WriteLine('{"ok":true}')
+            [Console]::Out.Flush()
+            continue
+        }
+        $anyMode = ($cmd -eq 'QUERY:any')
         $target = $null
         $sessions = $mgr.GetSessions()
         foreach ($s in $sessions) {
@@ -732,8 +761,24 @@ while ($null -ne [Console]::In.ReadLine()) {
         }
         if ($null -eq $target) {
             $cur = $mgr.GetCurrentSession()
-            if ($null -ne $cur -and $cur.SourceAppUserModelId -and $cur.SourceAppUserModelId.ToLower().Contains('spotify')) {
-                $target = $cur
+            if ($null -ne $cur) {
+                if ($anyMode) {
+                    $target = $cur
+                } elseif ($cur.SourceAppUserModelId -and $cur.SourceAppUserModelId.ToLower().Contains('spotify')) {
+                    $target = $cur
+                }
+            }
+        }
+        if ($null -eq $target -and $anyMode) {
+            foreach ($s in $sessions) {
+                $spb = $s.GetPlaybackInfo()
+                if ($spb -and "$($spb.PlaybackStatus)" -eq 'Playing') {
+                    $target = $s
+                    break
+                }
+            }
+            if ($null -eq $target -and $sessions.Count -gt 0) {
+                $target = $sessions[0]
             }
         }
         if ($null -eq $target) {
@@ -860,13 +905,14 @@ class _PsSmtcBridge:
             self._failed_until = time.monotonic() + 15.0
             return None
 
-    def query(self) -> SpotifyTrackState | None:
+    def query(self, player_mode: str = "spotify") -> SpotifyTrackState | None:
         with self._lock:
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
                 return None
             try:
-                proc.stdin.write("\n")
+                cmd = "QUERY:any\n" if player_mode == "any" else "QUERY:spotify\n"
+                proc.stdin.write(cmd)
                 proc.stdin.flush()
                 line = proc.stdout.readline()
                 if not line:
@@ -932,6 +978,22 @@ class _PsSmtcBridge:
             except Exception:
                 pass
 
+    def seek(self, position_sec: float) -> bool:
+        with self._lock:
+            proc = self._ensure_proc()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return False
+            try:
+                ticks = max(0, int(round(position_sec * 10_000_000)))
+                proc.stdin.write(f"SEEK:{ticks}\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                return bool(line)
+            except Exception:
+                self._terminate_locked()
+                self._failed_until = time.monotonic() + 2.0
+                return False
+
     def close(self) -> None:
         with self._lock:
             self._terminate_locked()
@@ -940,10 +1002,69 @@ class _PsSmtcBridge:
 _PS_SMTC_BRIDGE = _PsSmtcBridge()
 
 
-def _query_ps_smtc() -> SpotifyTrackState | None:
+def _query_ps_smtc(player_mode: str = "spotify") -> SpotifyTrackState | None:
     if sys.platform != "win32":
         return None
-    return _PS_SMTC_BRIDGE.query()
+    return _PS_SMTC_BRIDGE.query(player_mode=player_mode)
+
+
+def seek_smtc_position(position_sec: float) -> bool:
+    """Seek the active Windows SMTC media session without requiring Web API login."""
+    if sys.platform != "win32":
+        return False
+    return _PS_SMTC_BRIDGE.seek(position_sec)
+
+
+def toggle_spotify_like_hotkey() -> bool:
+    """Toggle Spotify's Liked state using Spotify's official Alt+Shift+B shortcut (no login)."""
+    if sys.platform != "win32":
+        return False
+    windows = _find_spotify_windows(include_hidden=True)
+    if not windows:
+        return False
+    hwnd = windows[0][0]
+    try:
+        user32 = ctypes.windll.user32
+        prev = int(user32.GetForegroundWindow() or 0)
+        was_iconic = bool(user32.IsIconic(hwnd))
+        if was_iconic:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            time.sleep(0.22)
+        # Brief Alt tap unlocks SetForegroundWindow
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.12)
+        # Alt+Shift+B
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x10, 0, 0, 0)
+        user32.keybd_event(0x42, 0, 0, 0)
+        user32.keybd_event(0x42, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(0x10, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.15)
+        if was_iconic:
+            user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        if prev and prev != hwnd:
+            user32.SetForegroundWindow(prev)
+        return True
+    except Exception:
+        return False
+
+
+def launch_spotify() -> bool:
+    """Focus Spotify if running, otherwise launch Spotify desktop."""
+    if send_media_command("focus_spotify"):
+        return True
+    if sys.platform == "win32":
+        import os
+
+        try:
+            os.startfile("spotify:")  # type: ignore[attr-defined]
+            return True
+        except OSError:
+            return False
+    return False
 
 
 def shutdown_smtc_bridge() -> None:
