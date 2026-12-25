@@ -72,6 +72,12 @@ class AppConfig:
     spotify_widget_show_eq: bool = True
     spotify_widget_show_time: bool = True
     spotify_widget_show_extra_controls: bool = True
+    spotify_widget_player_mode: str = "spotify"  # "spotify" | "any"
+    spotify_widget_scroll_once: bool = False
+    spotify_widget_show_launcher: bool = False
+    spotify_widget_show_play: bool = True
+    spotify_widget_show_prev: bool = True
+    spotify_widget_show_next: bool = True
     spotify_widget_client_id: str = ""
     spotify_prefer_video: bool = False
     mode: str = "video"
@@ -115,9 +121,11 @@ class AppConfig:
         except (TypeError, ValueError):
             self.spotify_widget_font_size = 10
         try:
-            self.spotify_widget_opacity = max(40, min(100, int(self.spotify_widget_opacity)))
+            self.spotify_widget_opacity = max(20, min(100, int(self.spotify_widget_opacity)))
         except (TypeError, ValueError):
             self.spotify_widget_opacity = 94
+        if self.spotify_widget_player_mode not in ("spotify", "any"):
+            self.spotify_widget_player_mode = "spotify"
         try:
             scale = float(self.spotify_widget_ctrl_scale)
             if scale != scale:  # NaN guard
