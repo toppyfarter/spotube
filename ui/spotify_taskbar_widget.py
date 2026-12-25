@@ -1569,13 +1569,6 @@ class SpotifyTaskbarWidget(QWidget):
         self._playlist_popup.track_play_requested.connect(self._on_track_play_requested)
         self._playlist_popup.closed.connect(self._on_popup_closed)
 
-        self._build_ui()
-        self._apply_ctrl_scale(self._ctrl_scale, persist=False)
-        self._restore_cached_startup_state()
-
-        self._state_signal.connect(self._apply_state)
-        self._web_result_signal.connect(self._on_web_result)
-
         self._dock_timer = QTimer(self)
         self._dock_timer.setInterval(350)
         self._dock_timer.timeout.connect(self._reposition_on_taskbar)
@@ -1591,6 +1584,13 @@ class SpotifyTaskbarWidget(QWidget):
         self._accent_anim_timer = QTimer(self)
         self._accent_anim_timer.setInterval(24)
         self._accent_anim_timer.timeout.connect(self._step_accent_blend)
+
+        self._build_ui()
+        self._apply_ctrl_scale(self._ctrl_scale, persist=False)
+        self._restore_cached_startup_state()
+
+        self._state_signal.connect(self._apply_state)
+        self._web_result_signal.connect(self._on_web_result)
 
     def _default_accent_hex(self) -> str:
         return LIGHT_THEME_GREEN_HEX if self._theme == "light" else SPOTIFY_GREEN_HEX
