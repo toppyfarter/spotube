@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "Spotube"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.3"
 APP_PUBLISHER = "Spotube"
 
 
@@ -67,6 +67,12 @@ class AppConfig:
     spotify_widget_show_artist: bool = True
     spotify_widget_show_progress: bool = True
     spotify_widget_auto_hide: bool = False
+    spotify_widget_dynamic_accent: bool = True
+    spotify_widget_ctrl_scale: float = 1.0
+    spotify_widget_show_eq: bool = True
+    spotify_widget_show_time: bool = True
+    spotify_widget_show_extra_controls: bool = True
+    spotify_widget_client_id: str = ""
     spotify_prefer_video: bool = False
     mode: str = "video"
     video_format: str = "mp4"
@@ -112,6 +118,14 @@ class AppConfig:
             self.spotify_widget_opacity = max(40, min(100, int(self.spotify_widget_opacity)))
         except (TypeError, ValueError):
             self.spotify_widget_opacity = 94
+        try:
+            scale = float(self.spotify_widget_ctrl_scale)
+            if scale != scale:  # NaN guard
+                scale = 1.0
+            self.spotify_widget_ctrl_scale = max(0.55, min(1.0, scale))
+        except (TypeError, ValueError):
+            self.spotify_widget_ctrl_scale = 1.0
+        self.spotify_widget_client_id = str(self.spotify_widget_client_id or "").strip()
         if self.search_style not in ("simple", "strict"):
             self.search_style = "strict" if self.strict_spotify_match else "simple"
         self.strict_spotify_match = self.search_style == "strict"
@@ -150,6 +164,12 @@ class AppConfig:
             spotify_widget_show_artist=self.spotify_widget_show_artist,
             spotify_widget_show_progress=self.spotify_widget_show_progress,
             spotify_widget_auto_hide=self.spotify_widget_auto_hide,
+            spotify_widget_dynamic_accent=self.spotify_widget_dynamic_accent,
+            spotify_widget_ctrl_scale=self.spotify_widget_ctrl_scale,
+            spotify_widget_show_eq=self.spotify_widget_show_eq,
+            spotify_widget_show_time=self.spotify_widget_show_time,
+            spotify_widget_show_extra_controls=self.spotify_widget_show_extra_controls,
+            spotify_widget_client_id=self.spotify_widget_client_id,
             spotify_prefer_video=self.spotify_prefer_video,
             mode="audio" if is_spotify else "video",
             video_format="mp4",
