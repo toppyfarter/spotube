@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QSlider,
     QToolTip,
     QVBoxLayout,
     QWidget,
@@ -55,6 +56,7 @@ from core.spotify_media import (
     attach_window_to_taskbar,
     detach_window_from_taskbar,
     get_player_mode,
+    get_spotify_app_volume,
     get_taskbar_hwnd,
     get_tray_notify_width,
     get_windows_taskbar_rect,
@@ -66,7 +68,11 @@ from core.spotify_media import (
     seek_smtc_position,
     send_media_command,
     set_player_mode,
+    set_smtc_repeat,
+    set_smtc_shuffle,
+    set_spotify_app_volume,
     split_artist_credits,
+    toggle_spotify_like_hotkey,
 )
 from core.spotify_web_api import ApiResult, SpotifyWebApiClient
 from ui.fluent import PALETTES, ThemeMode, animate_window_fade_in
@@ -574,6 +580,27 @@ class _TaskbarIconButton(QPushButton):
             d = r * 0.62
             painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
             painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+        elif kind == "volume":
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fg)
+            speaker = QPainterPath()
+            speaker.moveTo(cx - r * 0.85, cy - r * 0.34)
+            speaker.lineTo(cx - r * 0.42, cy - r * 0.34)
+            speaker.lineTo(cx + r * 0.08, cy - r * 0.78)
+            speaker.lineTo(cx + r * 0.08, cy + r * 0.78)
+            speaker.lineTo(cx - r * 0.42, cy + r * 0.34)
+            speaker.lineTo(cx - r * 0.85, cy + r * 0.34)
+            speaker.closeSubpath()
+            painter.drawPath(speaker)
+            pen = QPen(fg, max(1.25, r * 0.20), Qt.SolidLine, Qt.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            for rad in (r * 0.42, r * 0.78):
+                painter.drawArc(
+                    QRectF(cx + r * 0.08 - rad * 0.45, cy - rad, rad * 1.4, rad * 2),
+                    -42 * 16,
+                    84 * 16,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -1257,6 +1284,61 @@ class _DevicePopup(_FloatingPopupCard):
         self.close()
 
 
+class _VolumePopup(_FloatingPopupCard):
+    """Compact popup slider for Spotify's per-app Windows mixer volume."""
+
+    volume_changed = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(width=206, parent=parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 14)
+        lay.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        self._title = QLabel("Spotify Volume")
+        self._title.setStyleSheet("font-size: 11px; font-weight: 600;")
+        self._pct_lbl = QLabel("100%")
+        self._pct_lbl.setStyleSheet("font-size: 11px;")
+        hdr.addWidget(self._title, 1)
+        hdr.addWidget(self._pct_lbl)
+        lay.addLayout(hdr)
+
+        self._slider = QSlider(Qt.Horizontal)
+        self._slider.setRange(0, 100)
+        self._slider.setValue(100)
+        self._slider.valueChanged.connect(self._on_slider_changed)
+        lay.addWidget(self._slider)
+        self.set_theme("dark")
+
+    def set_theme(self, theme: ThemeMode) -> None:
+        super().set_theme(theme)
+        p = PALETTES.get(self._theme, PALETTES["dark"])
+        acc = self._accent.name()
+        self._title.setStyleSheet(f"color: {p['text']}; font-size: 11px; font-weight: 600; background: transparent;")
+        self._pct_lbl.setStyleSheet(f"color: {p['text_sec']}; font-size: 11px; background: transparent;")
+        self._slider.setStyleSheet(
+            f"""
+            QSlider::groove:horizontal {{ height: 4px; background: {p['border_strong']}; border-radius: 2px; }}
+            QSlider::sub-page:horizontal {{ background: {acc}; border-radius: 2px; }}
+            QSlider::handle:horizontal {{
+                background: {acc}; width: 12px; height: 12px; margin: -4px 0; border-radius: 6px;
+            }}
+            """
+        )
+
+    def set_volume_value(self, pct: int) -> None:
+        clamped = max(0, min(100, int(pct)))
+        self._slider.blockSignals(True)
+        self._slider.setValue(clamped)
+        self._slider.blockSignals(False)
+        self._pct_lbl.setText(f"{clamped}%")
+
+    def _on_slider_changed(self, val: int) -> None:
+        self._pct_lbl.setText(f"{val}%")
+        self.volume_changed.emit(int(val))
+
+
 # ---------------------------------------------------------------------------
 # Floating Playlists & Search Popup (Liked Songs, browse, drill-in, search)
 # ---------------------------------------------------------------------------
@@ -1466,7 +1548,7 @@ class SpotifyTaskbarWidget(QWidget):
     open_app_requested = Signal()
     ctrl_scale_changed = Signal(float)
 
-    DEFAULT_WIDTH = 360
+    DEFAULT_WIDTH = 400
     DEFAULT_HEIGHT = 40
     PROGRESS_HIT_HEIGHT = 9
 
@@ -1556,6 +1638,10 @@ class SpotifyTaskbarWidget(QWidget):
         self._show_play = True
         self._show_prev = True
         self._show_next = True
+        self._show_like = True
+        self._show_shuffle = True
+        self._show_repeat = True
+        self._show_volume = True
         self._scroll_once = False
         self._show_launcher = False
 
@@ -1584,6 +1670,10 @@ class SpotifyTaskbarWidget(QWidget):
         self._playlist_popup.liked_play_requested.connect(self._on_liked_play_requested)
         self._playlist_popup.track_play_requested.connect(self._on_track_play_requested)
         self._playlist_popup.closed.connect(self._on_popup_closed)
+
+        self._volume_popup = _VolumePopup(self)
+        self._volume_popup.volume_changed.connect(self._on_volume_slider_changed)
+        self._volume_popup.closed.connect(self._on_popup_closed)
 
         self._dock_timer = QTimer(self)
         self._dock_timer.setInterval(350)
@@ -1685,12 +1775,17 @@ class SpotifyTaskbarWidget(QWidget):
         self._btn_repeat.setToolTip("Cycle Repeat")
         self._btn_repeat.clicked.connect(self._on_repeat_clicked)
 
+        self._btn_volume = _TaskbarIconButton("volume", size=22, parent=self._controls_wrap)
+        self._btn_volume.setToolTip("Spotify Volume")
+        self._btn_volume.clicked.connect(self._toggle_volume_popup)
+
         self._extra_buttons = (
             self._btn_devices,
             self._btn_playlists,
             self._btn_like,
             self._btn_shuffle,
             self._btn_repeat,
+            self._btn_volume,
         )
 
         self._controls_layout.addWidget(self._btn_devices)
@@ -1701,6 +1796,7 @@ class SpotifyTaskbarWidget(QWidget):
         self._controls_layout.addWidget(self._btn_play)
         self._controls_layout.addWidget(self._btn_next)
         self._controls_layout.addWidget(self._btn_repeat)
+        self._controls_layout.addWidget(self._btn_volume)
         row.addWidget(self._controls_wrap)
 
         root.addLayout(row)
@@ -1798,6 +1894,7 @@ class SpotifyTaskbarWidget(QWidget):
         self._split_handle.set_accent(color)
         self._device_popup.set_accent(color)
         self._playlist_popup.set_accent(color)
+        self._volume_popup.set_accent(color)
         for btn in (
             self._btn_devices,
             self._btn_playlists,
@@ -1807,6 +1904,7 @@ class SpotifyTaskbarWidget(QWidget):
             self._btn_play,
             self._btn_next,
             self._btn_repeat,
+            self._btn_volume,
         ):
             btn.set_accent(color)
         self.update()
@@ -1846,9 +1944,17 @@ class SpotifyTaskbarWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _sync_extra_controls_visibility(self) -> None:
-        show_web = self._show_controls and self._show_extra_controls and self._web_api.is_authenticated
-        for b in self._extra_buttons:
-            b.setVisible(show_web)
+        base_show = self._show_controls and self._show_extra_controls
+        show_web = base_show and self._web_api.is_authenticated
+        self._btn_devices.setVisible(show_web)
+        self._btn_playlists.setVisible(show_web)
+        self._btn_like.setVisible(base_show and self._show_like)
+        self._btn_shuffle.setVisible(base_show and self._show_shuffle)
+        self._btn_repeat.setVisible(base_show and self._show_repeat)
+        self._btn_volume.setVisible(base_show and self._show_volume)
+        self._btn_prev.setVisible(self._show_controls and self._show_prev)
+        self._btn_play.setVisible(self._show_controls and self._show_play)
+        self._btn_next.setVisible(self._show_controls and self._show_next)
         self._split_handle.setVisible(self._show_controls)
         self._eq_bars.setVisible(self._show_eq and self._track.has_session)
 
@@ -1886,7 +1992,24 @@ class SpotifyTaskbarWidget(QWidget):
         label = f"{format_duration_sec(self._display_pos_sec)} / {format_duration_sec(self._display_dur_sec)}"
         self._info.set_time_label(label, self._show_time)
 
+    def _can_seek_current_session(self) -> bool:
+        if self._web_api.is_authenticated:
+            return True
+        if self._player_mode == "any":
+            return bool(self._track.can_seek)
+        return bool(self._track.is_premium and self._track.can_seek)
+
     def mouseMoveEvent(self, event) -> None:
+        if self._dragging_widget:
+            dx = int(round(event.globalPosition().x() - self._drag_start_global_x))
+            if self._position == "right":
+                new_off = self._drag_start_offset_x - dx
+            else:
+                new_off = self._drag_start_offset_x + dx
+            self._offset_x = max(0, min(1400, new_off))
+            self._reposition_on_taskbar()
+            event.accept()
+            return
         pos = event.position()
         in_bar = (
             self._show_progress
@@ -1898,10 +2021,11 @@ class SpotifyTaskbarWidget(QWidget):
             self._progress_hover_ratio = self._pos_to_seek_ratio(pos.x())
             target_sec = self._progress_hover_ratio * self._display_dur_sec
             tip = f"{format_duration_sec(target_sec)} / {format_duration_sec(self._display_dur_sec)}"
-            if self._web_api.is_authenticated:
+            if self._can_seek_current_session():
                 self.setCursor(Qt.PointingHandCursor)
             else:
-                tip += "  (connect Spotify in right-click menu to seek)"
+                self.setCursor(Qt.ArrowCursor)
+                tip += "  (Seeking requires Spotify Premium)"
             QToolTip.showText(QCursor.pos(), tip, self)
             if self._progress_dragging:
                 self._display_pos_sec = target_sec
@@ -1932,6 +2056,7 @@ class SpotifyTaskbarWidget(QWidget):
             and self._show_progress
             and self._display_dur_sec > 0.1
             and event.position().y() >= self.height() - self.PROGRESS_HIT_HEIGHT
+            and self._can_seek_current_session()
         ):
             self._progress_dragging = True
             self._progress_hover_ratio = self._pos_to_seek_ratio(event.position().x())
@@ -1949,19 +2074,6 @@ class SpotifyTaskbarWidget(QWidget):
             event.accept()
             return
         super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._dragging_widget:
-            dx = int(round(event.globalPosition().x() - self._drag_start_global_x))
-            if self._position == "right":
-                new_off = self._drag_start_offset_x - dx
-            else:
-                new_off = self._drag_start_offset_x + dx
-            self._offset_x = max(0, min(1400, new_off))
-            self._reposition_on_taskbar()
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if self._dragging_widget and event.button() == Qt.LeftButton:
@@ -2066,45 +2178,122 @@ class SpotifyTaskbarWidget(QWidget):
         self._monitor.force_refresh(delay_ms=320)
 
     def _on_like_clicked(self) -> None:
-        if not self._web_api.is_authenticated or not self._current_track_id:
-            return
         target = not self._liked
         self._liked = target
-        self._locks.set("liked", target, duration_sec=2.0)
+        self._locks.set("liked", target, duration_sec=2.5)
         self._btn_like.set_active(target)
-        tid = self._current_track_id
-        self._run_web_async("like", lambda: self._web_api.set_track_liked(tid, target))
+        if self._web_api.is_authenticated and self._current_track_id:
+            tid = self._current_track_id
+            self._run_web_async("like", lambda: self._web_api.set_track_liked(tid, target))
+        else:
+            def _toggle() -> None:
+                ok = toggle_spotify_like_hotkey()
+                if not ok:
+                    self._web_result_signal.emit(
+                        "like_hotkey",
+                        ApiResult(0, error="Could not toggle like hotkey."),
+                    )
+
+            threading.Thread(
+                target=_toggle,
+                name="SpotifyLikeHotkey",
+                daemon=True,
+            ).start()
 
     def _on_shuffle_clicked(self) -> None:
-        if not self._web_api.is_authenticated:
-            return
         target = not self._shuffle
         self._shuffle = target
-        self._locks.set("shuffle", target, duration_sec=2.0)
+        self._locks.set("shuffle", target, duration_sec=4.5)
         self._btn_shuffle.set_active(target)
-        self._run_web_async("shuffle", lambda: self._web_api.set_shuffle(target, self._active_device_id))
+        if self._web_api.is_authenticated:
+            self._run_web_async("shuffle", lambda: self._web_api.set_shuffle(target, self._active_device_id))
+        else:
+            def _set_shuf() -> None:
+                ok = set_smtc_shuffle(target)
+                if not ok:
+                    # Revert if SMTC explicitly failed
+                    self._locks.clear("shuffle")
+
+            threading.Thread(
+                target=_set_shuf,
+                name="SMTCShuffle",
+                daemon=True,
+            ).start()
+            self._monitor.force_refresh(delay_ms=80)
 
     def _on_repeat_clicked(self) -> None:
-        if not self._web_api.is_authenticated:
-            return
-        target = next_repeat_state(self._repeat)
+        if not self._track.is_premium and not self._web_api.is_authenticated:
+            # Spotify Free: cycle Off <-> Context (Repeat Track is Premium-only)
+            target = "context" if self._repeat == "off" else "off"
+        else:
+            target = next_repeat_state(self._repeat)
         self._repeat = target
-        self._locks.set("repeat", target, duration_sec=2.0)
+        self._locks.set("repeat", target, duration_sec=4.5)
         self._sync_repeat_icon()
-        self._run_web_async("repeat", lambda: self._web_api.set_repeat(target, self._active_device_id))
+        if self._web_api.is_authenticated:
+            self._run_web_async("repeat", lambda: self._web_api.set_repeat(target, self._active_device_id))
+        else:
+            def _set_rep() -> None:
+                ok = set_smtc_repeat(target)
+                if not ok:
+                    self._locks.clear("repeat")
+
+            threading.Thread(
+                target=_set_rep,
+                name="SMTCRepeat",
+                daemon=True,
+            ).start()
+            self._monitor.force_refresh(delay_ms=80)
 
     def _sync_repeat_icon(self) -> None:
         self._btn_repeat.set_icon_kind("repeat_one" if self._repeat == "track" else "repeat")
         self._btn_repeat.set_active(self._repeat != "off")
 
     # ------------------------------------------------------------------
-    # Popups: Devices & Playlists/Search
+    # Popups: Devices, Playlists/Search, & Volume
     # ------------------------------------------------------------------
 
     def _on_popup_closed(self) -> None:
-        self._popup_open = self._device_popup.isVisible() or self._playlist_popup.isVisible()
+        self._popup_open = (
+            self._device_popup.isVisible()
+            or self._playlist_popup.isVisible()
+            or self._volume_popup.isVisible()
+        )
         self._btn_devices.set_active(self._device_popup.isVisible())
         self._btn_playlists.set_active(self._playlist_popup.isVisible())
+        self._btn_volume.set_active(self._volume_popup.isVisible())
+
+    def _toggle_volume_popup(self) -> None:
+        if self._volume_popup.isVisible():
+            self._volume_popup.close()
+            return
+        self._device_popup.close()
+        self._playlist_popup.close()
+        self._popup_open = True
+        self._btn_volume.set_active(True)
+        vol = get_spotify_app_volume()
+        if vol is not None:
+            self._volume_popup.set_volume_value(vol)
+        self._volume_popup.anchor_to_widget(self._btn_volume, self, 74)
+        self._volume_popup.show()
+
+    def _on_volume_slider_changed(self, pct: int) -> None:
+        self._pending_vol_pct = int(pct)
+        if not getattr(self, "_vol_worker_running", False):
+            self._vol_worker_running = True
+
+            def _drain() -> None:
+                try:
+                    while True:
+                        target = self._pending_vol_pct
+                        self._pending_vol_pct = None
+                        if target is None:
+                            break
+                        set_spotify_app_volume(target)
+                finally:
+                    self._vol_worker_running = False
+
+            threading.Thread(target=_drain, name="SpotifyVolSet", daemon=True).start()
 
     def _toggle_device_popup(self) -> None:
         if self._device_popup.isVisible():
@@ -2257,6 +2446,11 @@ class SpotifyTaskbarWidget(QWidget):
         elif tag == "like_check" and result.ok and isinstance(result.data, bool):
             self._liked = bool(self._locks.resolve("liked", result.data))
             self._btn_like.set_active(self._liked)
+        elif tag in ("like", "like_hotkey"):
+            if not result.ok:
+                self._locks.clear("liked")
+                self._liked = not self._liked
+                self._btn_like.set_active(self._liked)
         elif tag == "devices":
             if result.ok and isinstance(result.data, dict):
                 devices = result.data.get("devices") or []
@@ -2377,6 +2571,7 @@ class SpotifyTaskbarWidget(QWidget):
         self._info.set_theme(self._theme)
         self._device_popup.set_theme(self._theme)
         self._playlist_popup.set_theme(self._theme)
+        self._volume_popup.set_theme(self._theme)
         for btn in (
             self._btn_devices,
             self._btn_playlists,
@@ -2386,6 +2581,7 @@ class SpotifyTaskbarWidget(QWidget):
             self._btn_play,
             self._btn_next,
             self._btn_repeat,
+            self._btn_volume,
         ):
             btn.set_theme(self._theme)
         target_hex = (
@@ -2449,6 +2645,16 @@ class SpotifyTaskbarWidget(QWidget):
             self._btn_play.set_icon_kind("pause" if eff_playing else "play")
             self._eq_bars.set_active(eff_playing)
             self._eq_bars.setVisible(self._show_eq)
+
+            if not self._web_api.is_authenticated:
+                eff_shuf = bool(self._locks.resolve("shuffle", state.is_shuffle))
+                if eff_shuf != self._shuffle:
+                    self._shuffle = eff_shuf
+                    self._btn_shuffle.set_active(eff_shuf)
+                eff_rep = str(self._locks.resolve("repeat", state.repeat_mode))
+                if eff_rep != self._repeat:
+                    self._repeat = eff_rep
+                    self._sync_repeat_icon()
 
             tid = _extract_track_id(state.track_url)
             if tid and tid != self._current_track_id:
@@ -2655,6 +2861,12 @@ class SpotifyTaskbarWidget(QWidget):
 
         # Individual Buttons submenu
         btn_menu = menu.addMenu("Buttons")
+        act_btn_like = btn_menu.addAction("Like (+)")
+        act_btn_like.setCheckable(True)
+        act_btn_like.setChecked(self._show_like)
+        act_btn_shuffle = btn_menu.addAction("Shuffle")
+        act_btn_shuffle.setCheckable(True)
+        act_btn_shuffle.setChecked(self._show_shuffle)
         act_btn_prev = btn_menu.addAction("Previous")
         act_btn_prev.setCheckable(True)
         act_btn_prev.setChecked(self._show_prev)
@@ -2664,6 +2876,12 @@ class SpotifyTaskbarWidget(QWidget):
         act_btn_next = btn_menu.addAction("Next")
         act_btn_next.setCheckable(True)
         act_btn_next.setChecked(self._show_next)
+        act_btn_repeat = btn_menu.addAction("Repeat")
+        act_btn_repeat.setCheckable(True)
+        act_btn_repeat.setChecked(self._show_repeat)
+        act_btn_vol = btn_menu.addAction("Volume")
+        act_btn_vol.setCheckable(True)
+        act_btn_vol.setChecked(self._show_volume)
         btn_menu.addSeparator()
         act_btn_thumb = btn_menu.addAction("Album art")
         act_btn_thumb.setCheckable(True)
@@ -2750,15 +2968,27 @@ class SpotifyTaskbarWidget(QWidget):
         elif chosen in bright_actions:
             self._opacity = bright_actions[chosen]
             self.update()
+        elif chosen == act_btn_like:
+            self._show_like = act_btn_like.isChecked()
+            self._sync_extra_controls_visibility()
+        elif chosen == act_btn_shuffle:
+            self._show_shuffle = act_btn_shuffle.isChecked()
+            self._sync_extra_controls_visibility()
         elif chosen == act_btn_prev:
             self._show_prev = act_btn_prev.isChecked()
-            self._btn_prev.setVisible(self._show_prev)
+            self._sync_extra_controls_visibility()
         elif chosen == act_btn_play:
             self._show_play = act_btn_play.isChecked()
-            self._btn_play.setVisible(self._show_play)
+            self._sync_extra_controls_visibility()
         elif chosen == act_btn_next:
             self._show_next = act_btn_next.isChecked()
-            self._btn_next.setVisible(self._show_next)
+            self._sync_extra_controls_visibility()
+        elif chosen == act_btn_repeat:
+            self._show_repeat = act_btn_repeat.isChecked()
+            self._sync_extra_controls_visibility()
+        elif chosen == act_btn_vol:
+            self._show_volume = act_btn_vol.isChecked()
+            self._sync_extra_controls_visibility()
         elif chosen == act_btn_thumb:
             self._show_thumb = act_btn_thumb.isChecked()
             self._art_badge.setVisible(self._show_thumb)
